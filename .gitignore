@@ -1,0 +1,19 @@
+# Environment & secrets
+.env
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Local runtime data & artifacts
+data/
+*.log
+.env
+__pycache__/
+*.pyc
+.venv/
+venv/
+data/vector_index/
+data/extracted_pages/
+data/canonical_dataset/
+*.log

@@ -1,0 +1,12 @@
+# Planned Python dependencies (do not install until approved; pin exact versions after install)
+streamlit
+psycopg2-binary
+pymupdf
+pytesseract
+pillow
+sentence-transformers==5.4.1
+faiss-cpu==1.16.1
+fastapi==0.115.12
+starlette==0.46.2
+google-genai
+python-dotenv

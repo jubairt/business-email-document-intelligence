@@ -1,0 +1,137 @@
+"""Streamlit interface for Email Upload, Processing, and Grounded Document Q&A (Stage 16)."""
+
+import streamlit as st
+
+import main
+
+
+st.set_page_config(page_title="Document Intelligence System", layout="wide")
+st.title("Business Email & Document Intelligence System")
+st.caption("Upload .eml Emails -> Malware Scan -> Extract & Chunk -> PostgreSQL + FAISS -> Grounded Gemini Q&A")
+
+# --- 1. Email Upload ---
+st.header("1. Upload Email (.eml)")
+uploaded_eml = st.file_uploader("Select an incoming .eml email file", type=["eml"])
+
+if uploaded_eml is not None:
+    st.info(f"Ready to process: **{uploaded_eml.name}** ({uploaded_eml.size:,} bytes)")
+    if st.button("Process Email", type="primary"):
+        with st.spinner("Running security scan, extraction, chunking, database storage, and FAISS sync..."):
+            proc_result = main.process_uploaded_email_bytes(
+                filename=uploaded_eml.name,
+                raw_bytes=uploaded_eml.getvalue(),
+            )
+        st.session_state["last_email_result"] = proc_result
+else:
+    st.caption("Upload an .eml file above and click Process Email when ready.")
+
+# --- 2. Processing Status ---
+proc_result = st.session_state.get("last_email_result")
+if proc_result is not None:
+    st.header("2. Processing Status")
+    overall_status = proc_result.get("status", "FAILED")
+    if overall_status == "COMPLETED":
+        st.success(f"Processing Status: {overall_status}")
+    elif overall_status in ("COMPLETED_WITH_WARNINGS", "DUPLICATE_SKIPPED"):
+        st.warning(f"Processing Status: {overall_status}")
+    else:
+        st.error(f"Processing Status: {overall_status}")
+
+    for st_entry in proc_result.get("stages") or []:
+        step_name = st_entry.get("step")
+        step_state = st_entry.get("status")
+        step_msg = st_entry.get("message")
+        if step_state == "PASS":
+            st.markdown(f"- **PASS** — **{step_name}**: {step_msg}")
+        elif step_state in ("WARN", "SKIPPED"):
+            st.markdown(f"- **{step_state}** — **{step_name}**: {step_msg}")
+        else:
+            st.markdown(f"- **FAIL** — **{step_name}**: {step_msg}")
+
+    eml_info = proc_result.get("email") or {}
+    if eml_info:
+        with st.expander("Email & Attachment Details", expanded=True):
+            st.markdown(
+                f"**Subject:** {eml_info.get('subject') or 'N/A'} | "
+                f"**From:** {eml_info.get('sender') or 'N/A'} | "
+                f"**Date:** {eml_info.get('date') or 'N/A'} | "
+                f"**Document ID:** `{eml_info.get('document_id')}` | "
+                f"**Chunks Created:** {eml_info.get('chunks_created', 0)}"
+            )
+            atts = proc_result.get("attachments") or []
+            if atts:
+                st.markdown("**Attachments:**")
+                for att in atts:
+                    st.markdown(
+                        f"- `{att.get('original_filename')}` — scan: `{att.get('scan_status')}` | "
+                        f"extraction: `{att.get('extraction_status')}` | "
+                        f"chunks: `{att.get('chunks_created', 0)}` | "
+                        f"doc_id: `{att.get('document_id')}`"
+                    )
+
+    for warn in proc_result.get("warnings") or []:
+        st.warning(warn)
+    for err in proc_result.get("errors") or []:
+        st.error(err)
+
+st.markdown("---")
+
+# --- 3. Ask Questions ---
+st.header("3. Ask Questions")
+question = st.text_area(
+    "Ask a question about any indexed emails or documents:",
+    placeholder="e.g. What was the latest supplier quotation, or what is allocated to TB(SC)?",
+    height=90,
+)
+top_k = st.slider("Retrieved evidence chunks (top_k)", min_value=3, max_value=10, value=5, step=1)
+
+if st.button("Ask Question"):
+    if not question.strip():
+        st.warning("Please enter a question before submitting.")
+    else:
+        with st.spinner("Running metadata-aware hybrid search, context expansion, and grounded answer generation..."):
+            result = main.ask_question(question=question.strip(), top_k=top_k)
+
+        status = result.get("confidence_status", "INSUFFICIENT_EVIDENCE")
+        if status == "SUPPORTED":
+            st.success(f"Confidence Status: {status}")
+        elif status == "PARTIALLY_SUPPORTED":
+            st.warning(f"Confidence Status: {status}")
+        else:
+            st.error(f"Confidence Status: {status}")
+
+        st.subheader("Answer")
+        st.markdown(result.get("answer") or "")
+
+        limitations = result.get("limitations") or []
+        if limitations:
+            st.subheader("Limitations & Extraction Warnings")
+            for note in limitations:
+                st.warning(note)
+
+        citations = result.get("citations") or []
+        if citations:
+            st.subheader("Source Citations")
+            for idx, cit in enumerate(citations, 1):
+                qst = (cit.get("quality_status") or {}).get("extraction_status", "UNKNOWN")
+                srefs = cit.get("source_references") or {}
+                email_note = ""
+                if srefs.get("email_subject") or (srefs.get("parent_email") or {}).get("email_subject"):
+                    subj = srefs.get("email_subject") or (srefs.get("parent_email") or {}).get("email_subject")
+                    email_note = f" | email: `{subj}`"
+                st.markdown(
+                    f"**{idx}. {cit.get('citation')}** — doc: `{cit.get('original_filename')}` | "
+                    f"pages: `{cit.get('page_numbers')}`{email_note} | `chunk_id`: `{cit.get('chunk_id')}` | "
+                    f"role: `{cit.get('context_role')}` | source: `{cit.get('retrieval_source')}` | extraction: `{qst}`"
+                )
+
+        retrieved = result.get("retrieved_chunks") or []
+        if retrieved:
+            with st.expander(f"Inspect Retrieved Evidence ({len(retrieved)} chunks)"):
+                for r in retrieved:
+                    st.markdown(
+                        f"**{r.get('chunk_id')}** (`{r.get('original_filename')}`, pages {r.get('page_numbers')}, "
+                        f"type `{r.get('content_type')}`, RRF `{r.get('rrf_score')}`)"
+                    )
+                    st.text((r.get("content") or "")[:1200])
+                    st.markdown("---")
