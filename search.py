@@ -1101,11 +1101,12 @@ def build_query_expansion_prompt(query_text, max_expansions=MAX_EXPANDED_QUERIES
 
 Rules:
 1. Preserve the EXACT original meaning and intent of the user question.
-2. You may rephrase keywords or expand clear abbreviations/acronyms when obvious (e.g. TB(SC) -> Treasury Board Subcommittee), without guessing unknown facts.
-3. Do NOT answer the question.
-4. Do NOT invent new facts, figures, dates, company names, entities, or unsupported acronyms.
-5. Keep each query concise (under 20 words), single-line, and distinct from the original query.
-6. Return ONLY valid JSON matching:
+2. Standard document titles & abbreviations: when a question refers to generic financial reports such as "financial statement", "financial-statement amounts", or "balance sheet", emit one concise query using the standard statement title (e.g. "Statement of Financial Position" for assets/liabilities/equity, "Statement of Comprehensive Net Expenditure" for income/expenditure, or "Statement of Cash Flows" for cash flows), and expand obvious acronyms (e.g. TB(SC) -> Treasury Board Subcommittee). Do NOT guess unknown facts.
+3. Keep each expanded query concise (3-8 words) targeting ONE source or statement title so keyword search matches accurately; NEVER combine two alternative titles (like "Statement of Financial Position" and "Balance Sheet") into the same query.
+4. When a question compares two or more distinct sources, visuals, statements, or items (e.g. "Compare A with B"), make separate queries targeting each item/source individually so both sides are retrieved.
+5. Do NOT answer the question.
+6. Do NOT invent new facts, figures, dates, company names, entities, or unsupported acronyms.
+7. Return ONLY valid JSON matching:
 {{"expanded_queries": ["query 1", "query 2", "query 3"]}}
 
 User query: {query_text}"""
@@ -1401,6 +1402,7 @@ def parse_metadata_intent(question):
         "preferred_doc_types": [],
         "preferred_doc_terms": [],
         "date_preference": None,  # "latest" | "oldest" | None
+        "page_position_preference": None,  # "last" | None
         "comparison_mode": False,
         "has_hard_filter": False,
         "has_soft_preferences": False,
@@ -1441,15 +1443,24 @@ def parse_metadata_intent(question):
         intent["hard_thread_terms"].append(m_thread.group(1).strip())
 
     # 3. Document type (hard ONLY on explicit exclusivity, soft otherwise)
-    if re.search(r"\b(?:only(?:\s+search|\s+use|\s+include)?\s+emails?|emails?\s+only|only\s+in\s+emails?)\b", q_low):
+    # Distinguish questions about an email address printed inside a document from questions targeting .eml email files
+    q_for_eml_type = re.sub(
+        r"\b(?:e-?mail\s+address(?:es)?|(?:correspondence|contact|public|enquiry|enquiries|support)\s+e-?mail|e-?mail\s+(?:printed|listed|shown|stated|found|given)\s+(?:on|in))\b",
+        " ",
+        q_low,
+    )
+    if re.search(r"\b(?:only(?:\s+search|\s+use|\s+include)?\s+emails?|emails?\s+only|only\s+in\s+emails?)\b", q_for_eml_type):
         intent["hard_doc_types"].append("eml")
-    elif re.search(r"\b(?:emails?|e-mail|his\s+last\s+email|her\s+last\s+email|inbox|in\s+the\s+email)\b", q_low):
+    elif re.search(r"\b(?:emails?|e-mail|his\s+last\s+email|her\s+last\s+email|inbox|in\s+the\s+email)\b", q_for_eml_type):
         intent["preferred_doc_types"].append("eml")
 
     if re.search(r"\b(?:only(?:\s+search|\s+use|\s+include)?\s+pdfs?|pdfs?\s+only|only\s+in\s+pdfs?)\b", q_low):
         intent["hard_doc_types"].append("pdf")
-    elif re.search(r"\b(?:pdf\s+report|the\s+pdf|in\s+pdf|attached\s+pdf)\b", q_low):
+    elif re.search(r"\b(?:pdf\s+(?:report|page|file|document)|the\s+pdf|in\s+pdf|attached\s+(?:pdf|report|document)|supplied\s+attachment)\b", q_low):
         intent["preferred_doc_types"].append("pdf")
+
+    if re.search(r"\b(?:final|last|closing|back)\s+page\b", q_low):
+        intent["page_position_preference"] = "last"
 
     # 4. Sender extraction (hard only on explicit exclusivity; soft otherwise)
     def _clean_sender_candidate(raw_cand):
@@ -1562,6 +1573,7 @@ def parse_metadata_intent(question):
         or intent["preferred_doc_types"]
         or intent["preferred_doc_terms"]
         or intent["date_preference"]
+        or intent["page_position_preference"]
         or intent["comparison_mode"]
     )
     return intent
@@ -1578,10 +1590,14 @@ def _build_catalog_from_chunks(chunks):
             "document_id": did,
             "original_filename": ch.get("original_filename") or did,
             "document_type": ch.get("document_type") or "",
+            "total_pages": 0,
             "document_metadata": dict(ch.get("document_metadata") or {}),
             "sample_source_refs": dict(ch.get("source_references") or {}),
             "relationships": dict(ch.get("relationships") or {}),
         })
+        pg_nums = [int(p) for p in (ch.get("page_numbers") or []) if p is not None]
+        if pg_nums:
+            entry["total_pages"] = max(int(entry["total_pages"] or 0), max(pg_nums))
         if not entry["sample_source_refs"] and ch.get("source_references"):
             entry["sample_source_refs"] = dict(ch["source_references"])
     return list(by_doc.values())
@@ -1614,6 +1630,7 @@ def resolve_metadata_constraints(intent, doc_catalog, explicit_document_id=None)
             "preferred_doc_types": list(intent.get("preferred_doc_types") or []),
             "preferred_doc_terms": list(intent.get("preferred_doc_terms") or []),
             "date_preference": intent.get("date_preference"),
+            "page_position_preference": intent.get("page_position_preference"),
             "comparison_mode": bool(intent.get("comparison_mode")),
         },
         "hard_filter_requested": bool(intent.get("has_hard_filter")),
@@ -2083,6 +2100,67 @@ def search_hybrid(
         else:
             pg_records = {}
 
+        # Explicit final/last-page metadata lookup for matching multi-page PDF / candidate documents
+        final_page_cids = set()
+        if metadata_intent.get("page_position_preference") == "last" and doc_catalog:
+            pref_types = set(metadata_intent.get("preferred_doc_types") or [])
+            candidate_docs = []
+            for doc in doc_catalog:
+                did = str(doc.get("document_id") or "").strip()
+                if not did:
+                    continue
+                if document_id and did != str(document_id):
+                    continue
+                if allowed_doc_set is not None and did not in allowed_doc_set:
+                    continue
+                t_pages = int(doc.get("total_pages") or 0)
+                if t_pages < 1:
+                    continue
+                dtype = _extract_doc_type_norm(doc)
+                if pref_types and dtype not in pref_types:
+                    continue
+                candidate_docs.append((did, t_pages, dtype))
+
+            # Prefer multi-page documents over 1-page wrappers unless no multi-page docs exist
+            multi_docs = [d for d in candidate_docs if d[1] > 1]
+            target_docs = multi_docs if multi_docs else candidate_docs
+            target_pairs = [(did, tp) for did, tp, _ in target_docs]
+            if target_pairs:
+                if chunks_override is not None:
+                    pair_set = set(target_pairs)
+                    pos_chunks = [
+                        c for c in chunks_override
+                        if any((str(c.get("document_id") or "").strip(), int(p)) in pair_set for p in (c.get("page_numbers") or []))
+                        and (not content_type or c.get("content_type") == content_type)
+                    ]
+                else:
+                    pos_chunks = database.fetch_chunks_by_document_pages(
+                        target_pairs,
+                        content_type=content_type,
+                        env_path=env_path,
+                        conn=pg_conn,
+                    )
+                existing_fused_cids = {str(x["chunk_id"]) for x in fused_slice}
+                for pch in pos_chunks:
+                    pcid = str(pch["chunk_id"])
+                    final_page_cids.add(pcid)
+                    pg_records[pcid] = pch
+                    if pcid not in existing_fused_cids:
+                        fused_slice.append({
+                            "chunk_id": pcid,
+                            "faiss_score": None,
+                            "fts_score": None,
+                            "faiss_rank": None,
+                            "fts_rank": None,
+                            "rrf_score": 0.0,
+                            "retrieval_source": "metadata_page_lookup",
+                            "matched_vector_id": None,
+                            "matched_window_id": None,
+                            "matched_window_number": None,
+                            "total_windows": None,
+                        })
+                        existing_fused_cids.add(pcid)
+
         # Compute valid source-date bounds across candidate pool for normalized recency/oldest boost
         date_bounds = None
         if meta_trace["soft_preferences_active"] and pg_records:
@@ -2108,6 +2186,10 @@ def search_hybrid(
 
             if meta_trace["soft_preferences_active"]:
                 boost, reasons, src_date_raw = _score_metadata_boost(rec, item, metadata_intent, date_bounds)
+                if cid in final_page_cids:
+                    boost = max(boost, 0.04)
+                    if "final_page_metadata_match" not in reasons:
+                        reasons.append("final_page_metadata_match")
             else:
                 d_info = _extract_source_date_info(rec)
                 src_date_raw = d_info["raw_date"] if d_info else None
@@ -2315,12 +2397,57 @@ def _adjacent_from_sorted(orig_chunk, ordered_group, role, priority, reason_pref
     return out
 
 
+def _select_page_explanatory_text(orig, same_doc_pool, max_items=2, require_overlap=True):
+    """Select bounded same-document, same-page explanatory text chunks relevant to a visual or table chunk."""
+    orig_cid = str(orig.get("chunk_id") or "")
+    orig_pages = set(orig.get("page_numbers") or [])
+    if not orig_pages or max_items <= 0:
+        return []
+
+    stop = {
+        "the", "and", "for", "with", "that", "this", "from", "are", "was", "were",
+        "have", "has", "been", "into", "over", "under", "total", "year", "years",
+        "figure", "table", "chart", "visual", "page", "section", "rows", "columns",
+        "values", "title", "units", "percent", "million", "billion", "thousands",
+    }
+    orig_text = f"{orig.get('section_title') or ''} {orig.get('content') or ''}".lower()
+    orig_tokens = {tok for tok in re.findall(r"[a-z0-9]{3,}", orig_text) if tok not in stop}
+
+    scored = []
+    fallback = []
+    for cand in same_doc_pool:
+        cand_cid = str(cand.get("chunk_id") or "")
+        if not cand_cid or cand_cid == orig_cid:
+            continue
+        if cand.get("content_type") != "text":
+            continue
+        cand_pages = set(cand.get("page_numbers") or [])
+        if not (orig_pages & cand_pages):
+            continue
+        cand_text = f"{cand.get('section_title') or ''} {cand.get('content') or ''}".lower()
+        cand_tokens = {tok for tok in re.findall(r"[a-z0-9]{3,}", cand_text) if tok not in stop}
+        overlap = len(orig_tokens & cand_tokens)
+        note_cue = 1 if any(k in cand_text for k in ("note", "footnote", "source:", "variance", "outturn", "estimate", "restated", "increased", "decreased", "fell")) else 0
+        if overlap > 0:
+            scored.append((-(overlap * 2 + note_cue), _chunk_order_key(cand), cand))
+        elif not require_overlap:
+            fallback.append((-(note_cue), _chunk_order_key(cand), cand))
+
+    scored.sort(key=lambda x: (x[0], x[1]))
+    chosen = [item[2] for item in scored[:max_items]]
+    if (not chosen) and (not require_overlap) and fallback:
+        fallback.sort(key=lambda x: (x[0], x[1]))
+        chosen = [item[2] for item in fallback[:max_items]]
+    return chosen
+
+
 def _select_text_context(orig, same_doc_pool):
     """Select parent section and bounded adjacent text context within the same document and section."""
     cid = str(orig.get("chunk_id") or "")
     pid = str(orig.get("parent_id") or "").strip()
     orig_sec = str(orig.get("section_title") or "").strip().lower()
     orig_pg = _first_page_num(orig)
+    orig_pages = set(orig.get("page_numbers") or [])
     selected = []
 
     # 1. Explicit standalone parent row (if stored as a chunk_id)
@@ -2340,7 +2467,12 @@ def _select_text_context(orig, same_doc_pool):
     if cid not in {str(x.get("chunk_id")) for x in same_parent}:
         same_parent.append(orig)
     same_parent.sort(key=_chunk_order_key)
-    selected.extend(_adjacent_from_sorted(orig, same_parent, "adjacent_context", 4, "same_parent_text", max_each_side=1))
+    same_page_siblings = [
+        x for x in same_parent
+        if not orig_pages or (set(x.get("page_numbers") or []) & orig_pages)
+    ]
+    same_parent_radius = 2 if (len(same_page_siblings) >= 3) else 1
+    selected.extend(_adjacent_from_sorted(orig, same_parent, "adjacent_context", 4, "same_parent_text", max_each_side=same_parent_radius))
 
     # 3. Same-section adjacent fallback only if same_parent didn't provide neighbors and section_title exists
     if not has_standalone_parent and len(same_parent) <= 1 and orig_sec:
@@ -2354,6 +2486,21 @@ def _select_text_context(orig, same_doc_pool):
             same_sec.append(orig)
         same_sec.sort(key=_chunk_order_key)
         selected.extend(_adjacent_from_sorted(orig, same_sec, "adjacent_context", 4, "same_section_adjacent_text", max_each_side=1))
+
+    # 4. Same-page co-located visual chunk ONLY when text explicitly cites a numbered figure/chart/diagram on that page
+    orig_txt = str(orig.get("content") or "")
+    fig_refs = re.findall(r"\b(?:figure|fig\.?|chart|diagram)\s+\d+\b", orig_txt, flags=re.IGNORECASE)
+    if fig_refs and orig_pages:
+        for cand in same_doc_pool:
+            if cand.get("content_type") != "visual":
+                continue
+            cand_pages = set(cand.get("page_numbers") or [])
+            if not (orig_pages & cand_pages):
+                continue
+            cand_blob = f"{cand.get('section_title') or ''} {cand.get('content') or ''}".lower()
+            if any(re.sub(r"\s+", " ", fr.replace(".", "").lower()) in cand_blob for fr in fig_refs):
+                selected.append((cand, "visual_context", 3, "text_referenced_same_page_visual"))
+                break
 
     return selected
 
@@ -2388,23 +2535,36 @@ def _select_table_context(orig, same_doc_pool, max_items=DEFAULT_MAX_TABLE_CONTE
         same_table.append(orig)
     same_table.sort(key=_chunk_order_key)
 
-    orig_has_footnotes = bool(orig_rels.get("footnotes")) or ("footnotes:" in str(orig.get("content") or "").lower())
+    orig_txt = str(orig.get("content") or "")
+    has_embedded_hdrs = ("Units:" in orig_txt and "Columns:" in orig_txt)
+    orig_has_footnotes = bool(orig_rels.get("footnotes")) or ("footnotes:" in orig_txt.lower())
     for cand in same_table:
         cand_cid = str(cand.get("chunk_id") or "")
         if cand_cid == cid:
             continue
         crels = cand.get("relationships") or {}
-        if int(crels.get("part_index") or 0) == 1:
+        if int(crels.get("part_index") or 0) == 1 and not has_embedded_hdrs:
             selected.append((cand, "table_context", 2, "same_table_part1_headers_units"))
         elif (not orig_has_footnotes) and (bool(crels.get("footnotes")) or "footnotes:" in str(cand.get("content") or "").lower()):
             selected.append((cand, "table_context", 2, "same_table_footnotes"))
 
-    selected.extend(_adjacent_from_sorted(orig, same_table, "adjacent_context", 4, "same_table_row_group", max_each_side=1))
+    adj_tables = _adjacent_from_sorted(orig, same_table, "adjacent_context", 3, "same_table_row_group", max_each_side=1)
+    if has_embedded_hdrs:
+        # When headers/units are already embedded, forward continuations stay priority 3 while earlier parts drop to 4
+        adj_tables = [
+            (cand, role, (4 if rsn.endswith("_prev") else 3), rsn)
+            for cand, role, _, rsn in adj_tables
+        ]
+    selected.extend(adj_tables)
+    # Bounded co-located explanatory text overlapping table terminology/units (never mixes separate tables)
+    for exp_txt in _select_page_explanatory_text(orig, same_doc_pool, max_items=1, require_overlap=True):
+        selected.append((exp_txt, "table_context", 3, "same_page_table_explanatory_text"))
+
     return selected[:max_items]
 
 
 def _select_visual_context(orig, same_doc_pool, max_items=DEFAULT_MAX_VISUAL_CONTEXT_CHUNKS):
-    """Select related elements/axes/legend strictly from the same visual structure."""
+    """Select related elements/axes/legend strictly from the same visual structure plus co-located explanatory text."""
     cid = str(orig.get("chunk_id") or "")
     pid = str(orig.get("parent_id") or "").strip()
 
@@ -2435,6 +2595,10 @@ def _select_visual_context(orig, same_doc_pool, max_items=DEFAULT_MAX_VISUAL_CON
             selected.append((cand, "visual_context", 2, "same_visual_axes_and_legend"))
 
     selected.extend(_adjacent_from_sorted(orig, same_visual, "visual_context", 3, "same_visual_sibling", max_each_side=1))
+    # Add bounded same-page explanatory narrative text (catches chart/infographic vs narrative prose discrepancies)
+    for exp_txt in _select_page_explanatory_text(orig, same_doc_pool, max_items=2, require_overlap=False):
+        selected.append((exp_txt, "visual_context", 3, "same_page_visual_explanatory_text"))
+
     return selected[:max_items]
 
 
@@ -2550,6 +2714,22 @@ def expand_retrieved_context(
         for ch in originals
         if _is_email_chunk(ch) and str(ch.get("document_id") or "").strip()
     }
+    visual_table_doc_pages = {}
+    for ch in originals:
+        doc_k = str(ch.get("document_id") or "").strip()
+        if not doc_k:
+            continue
+        is_vis_or_tbl = (
+            ch.get("content_type") in ("visual", "table")
+            or ch.get("chunk_type") in ("chart_group", "diagram_group", "infographic_group", "visual_subgroup", "table_full", "table_row_group")
+            or bool(re.search(r"\b(?:figure|fig\.?|chart|diagram)\s+\d+\b", str(ch.get("content") or ""), flags=re.IGNORECASE))
+        )
+        if is_vis_or_tbl:
+            for pg_val in (ch.get("page_numbers") or []):
+                try:
+                    visual_table_doc_pages.setdefault(doc_k, set()).add(int(pg_val))
+                except (TypeError, ValueError):
+                    pass
     has_thread_metadata = any(any(_email_thread_info(ch)) for ch in originals if _is_email_chunk(ch))
 
     if context_chunks_override is not None:
@@ -2579,6 +2759,30 @@ def expand_retrieved_context(
                 conn=pg_conn,
             )
             db_queries_executed += 1
+            if visual_table_doc_pages:
+                seen_pool_cids = {str(c.get("chunk_id") or "") for c in pool_chunks}
+                page_clauses = []
+                page_params = []
+                for doc_k, pg_set in sorted(visual_table_doc_pages.items()):
+                    if pg_set:
+                        page_clauses.append("(c.document_id = %s AND c.page_numbers && %s::int[] AND c.content_type IN ('text', 'visual'))")
+                        page_params.extend([doc_k, sorted(pg_set)])
+                if page_clauses:
+                    with pg_conn.cursor() as cur:
+                        sql_pg = (
+                            database._CHUNK_WITH_DOC_SELECT
+                            + f"\nWHERE ({' OR '.join(page_clauses)})\n"
+                            + "ORDER BY c.document_id ASC, c.page_numbers ASC, c.parent_id ASC, c.chunk_id ASC\nLIMIT 30;"
+                        )
+                        cur.execute(sql_pg, page_params)
+                        pg_rows = cur.fetchall()
+                        pg_cols = [d[0] for d in cur.description]
+                        for extra_ch in database._rows_to_chunk_dicts(pg_rows, pg_cols):
+                            ecid = str(extra_ch.get("chunk_id") or "")
+                            if ecid and ecid not in seen_pool_cids:
+                                seen_pool_cids.add(ecid)
+                                pool_chunks.append(extra_ch)
+                    db_queries_executed += 1
             if has_thread_metadata:
                 email_thread_pool = database.fetch_email_thread_chunks(
                     exclude_document_ids=email_doc_ids,

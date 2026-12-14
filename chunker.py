@@ -380,10 +380,19 @@ def chunk_local_table(
     inferred_title, footnotes = _extract_table_context(page_record, table_pos_index)
     title = inferred_title or section_title
 
-    # Detect printed unit token from first header or nearby title without domain-specific rules
-    units = None
-    if headers and re.search(r"\b(?:in\s+[£$€¥]|£|%|fte|bn|m\b|000)", headers[0], re.IGNORECASE):
+    # Detect printed unit token from table_data, first header, or table title without domain-specific rules
+    units = table_data.get("units") or None
+    if not units and headers and re.search(r"\b(?:in\s+[£$€¥]|£|%|fte|bn|m\b|000)", headers[0], re.IGNORECASE):
         units = headers[0]
+    if not units:
+        title_hint = str(title or section_title or "")
+        m_u = re.search(
+            r"\b(?:all\s+figures\s+(?:are\s+)?(?:presented\s+)?in|figures\s+in|in)\s+([£$€¥](?:000'?s?|m|bn|k|million|billion)|%)\b|\(([£$€¥](?:000'?s?|m|bn|k)|%)\)|([£$€¥](?:000'?s?|bn|m|k))\b",
+            title_hint,
+            flags=re.IGNORECASE,
+        )
+        if m_u:
+            units = (m_u.group(1) or m_u.group(2) or m_u.group(3)).strip()
 
     parent_id = f"{doc_id}_p{pg:03d}_tbl_{tbl_idx:03d}"
     src_elem_id = f"p{pg:03d}_tbl_{tbl_idx:03d}"
@@ -614,6 +623,10 @@ def chunk_visual_reconstructions(page_record, section_title, section_path, max_e
         bboxes = []
         if vr.get("crop_bbox_px"):
             bboxes.append({"crop_bbox_px": vr["crop_bbox_px"], "coord_system": vr.get("page_coordinate_system")})
+
+        # Skip emitting a content-free visual stub when all visual elements/tables were deduplicated
+        if not kept_els and not kept_tables and not attached_axes and not uncertains:
+            continue
 
         # Keep cohesive small/medium visuals together; split oversized multi-chart sidecars at logical chart boundaries
         non_axis_count = len([e for e in kept_els if e.get("element_type") not in ("axis_label", "other")])

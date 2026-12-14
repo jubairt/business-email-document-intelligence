@@ -83,55 +83,66 @@ question = st.text_area(
     placeholder="e.g. What was the latest supplier quotation, or what is allocated to TB(SC)?",
     height=90,
 )
-top_k = st.slider("Retrieved evidence chunks (top_k)", min_value=3, max_value=10, value=5, step=1)
 
 if st.button("Ask Question"):
     if not question.strip():
         st.warning("Please enter a question before submitting.")
     else:
         with st.spinner("Running metadata-aware hybrid search, context expansion, and grounded answer generation..."):
-            result = main.ask_question(question=question.strip(), top_k=top_k)
+            st.session_state["last_qa_result"] = main.ask_question(question=question.strip(), top_k=5)
 
-        status = result.get("confidence_status", "INSUFFICIENT_EVIDENCE")
-        if status == "SUPPORTED":
-            st.success(f"Confidence Status: {status}")
-        elif status == "PARTIALLY_SUPPORTED":
-            st.warning(f"Confidence Status: {status}")
-        else:
-            st.error(f"Confidence Status: {status}")
+result = st.session_state.get("last_qa_result")
+if result is not None:
+    status = result.get("confidence_status", "INSUFFICIENT_EVIDENCE")
+    if status == "SUPPORTED":
+        st.success(f"Confidence Status: {status}")
+    elif status == "PARTIALLY_SUPPORTED":
+        st.warning(f"Confidence Status: {status}")
+    else:
+        st.error(f"Confidence Status: {status}")
 
-        st.subheader("Answer")
-        st.markdown(result.get("answer") or "")
+    st.subheader("Answer")
+    st.markdown(result.get("answer") or "")
 
-        limitations = result.get("limitations") or []
-        if limitations:
-            st.subheader("Limitations & Extraction Warnings")
-            for note in limitations:
-                st.warning(note)
+    limitations = result.get("limitations") or []
+    if limitations:
+        st.subheader("Limitations & Extraction Warnings")
+        for note in limitations:
+            st.warning(note)
 
-        citations = result.get("citations") or []
-        if citations:
-            st.subheader("Source Citations")
-            for idx, cit in enumerate(citations, 1):
-                qst = (cit.get("quality_status") or {}).get("extraction_status", "UNKNOWN")
-                srefs = cit.get("source_references") or {}
-                email_note = ""
-                if srefs.get("email_subject") or (srefs.get("parent_email") or {}).get("email_subject"):
-                    subj = srefs.get("email_subject") or (srefs.get("parent_email") or {}).get("email_subject")
-                    email_note = f" | email: `{subj}`"
-                st.markdown(
-                    f"**{idx}. {cit.get('citation')}** — doc: `{cit.get('original_filename')}` | "
-                    f"pages: `{cit.get('page_numbers')}`{email_note} | `chunk_id`: `{cit.get('chunk_id')}` | "
-                    f"role: `{cit.get('context_role')}` | source: `{cit.get('retrieval_source')}` | extraction: `{qst}`"
-                )
+    # Normal user view: only grouped, human-readable supporting sources (no internal IDs/scores/roles)
+    citations = result.get("citations") or []
+    grouped_sources = result.get("grouped_citations")
+    if grouped_sources is None and citations:
+        grouped_sources = main.answer.build_grouped_citations(citations)
+    if grouped_sources:
+        st.subheader("Sources")
+        for idx, src in enumerate(grouped_sources, 1):
+            st.markdown(f"**{idx}.** {src.get('source_label')}")
 
-        retrieved = result.get("retrieved_chunks") or []
-        if retrieved:
-            with st.expander(f"Inspect Retrieved Evidence ({len(retrieved)} chunks)"):
-                for r in retrieved:
+    # Separated optional developer/debug diagnostics (preserves full underlying records untouched)
+    retrieved = result.get("retrieved_chunks") or []
+    if citations or retrieved:
+        st.markdown("---")
+        if st.checkbox("Show developer / debug evidence", value=False, key="show_dev_debug"):
+            st.subheader("Developer / Debug Evidence")
+            if citations:
+                st.markdown("**Supporting Citation Traceability**")
+                for idx, cit in enumerate(citations, 1):
+                    qst = (cit.get("quality_status") or {}).get("extraction_status", "UNKNOWN")
                     st.markdown(
-                        f"**{r.get('chunk_id')}** (`{r.get('original_filename')}`, pages {r.get('page_numbers')}, "
-                        f"type `{r.get('content_type')}`, RRF `{r.get('rrf_score')}`)"
+                        f"**{idx}. {cit.get('evidence_id')} — {cit.get('citation')}** — "
+                        f"doc: `{cit.get('original_filename')}` (`{cit.get('document_id')}`) | "
+                        f"pages: `{cit.get('page_numbers')}` | `chunk_id`: `{cit.get('chunk_id')}` | "
+                        f"role: `{cit.get('context_role')}` | source: `{cit.get('retrieval_source')}` | "
+                        f"RRF: `{cit.get('rrf_score')}` | extraction: `{qst}`"
                     )
-                    st.text((r.get("content") or "")[:1200])
-                    st.markdown("---")
+            if retrieved:
+                with st.expander(f"Inspect Raw Retrieved Evidence ({len(retrieved)} chunks)", expanded=False):
+                    for r in retrieved:
+                        st.markdown(
+                            f"**{r.get('chunk_id')}** (`{r.get('original_filename')}`, pages {r.get('page_numbers')}, "
+                            f"type `{r.get('content_type')}`, RRF `{r.get('rrf_score')}`)"
+                        )
+                        st.text((r.get("content") or "")[:1200])
+                        st.markdown("---")

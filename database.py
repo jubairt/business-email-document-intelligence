@@ -545,9 +545,12 @@ _FTS_STOPWORDS = frozenset({
     "does", "did", "do", "is", "are", "am", "be", "been", "being",
     "have", "has", "had", "the", "a", "an", "and", "or", "but",
     "in", "on", "at", "to", "for", "of", "from", "by", "with", "into",
-    "under", "across", "between", "versus", "vs", "against", "compared",
+    "under", "across", "between", "versus", "vs", "against", "compared", "compare",
     "about", "its", "their", "that", "this", "these", "those",
-    "many", "much", "until", "must",
+    "many", "much", "until", "must", "not", "only", "both", "each", "same",
+    "show", "shown", "explain", "describe", "identify", "list", "treat",
+    "exact", "exactly", "difference", "please", "directly", "separately",
+    "using", "based",
 })
 
 
@@ -583,6 +586,31 @@ def search_chunks_full_text(
     if not clean_query:
         return []
     or_query = _build_fts_or_query(clean_query)
+    raw_anchors = re.findall(
+        r"\b(?:figure|fig\.?|table|note|section|chart|appendix|schedule|exhibit)\s+\d+[a-z]?\b",
+        clean_query,
+        flags=re.IGNORECASE,
+    )
+    anchors = []
+    for anc in raw_anchors:
+        norm_a = re.sub(r"\s+", " ", anc.replace(".", "").strip())
+        if norm_a.lower() not in {x.lower() for x in anchors}:
+            anchors.append(norm_a)
+        if len(anchors) >= 3:
+            break
+    # Also boost contiguous two-word noun/concept phrases from non-stopword query words
+    clean_words = [
+        w for w in re.findall(r"[A-Za-z0-9]+", clean_query.lower())
+        if w not in _FTS_STOPWORDS and (len(w) > 1 or w.isdigit())
+    ]
+    anchor_lowers = {a.lower() for a in anchors}
+    bigrams = []
+    for i in range(len(clean_words) - 1):
+        bg = f"{clean_words[i]} {clean_words[i + 1]}"
+        if bg not in anchor_lowers and bg not in bigrams and not (clean_words[i].isdigit() and clean_words[i + 1].isdigit()):
+            bigrams.append(bg)
+        if len(bigrams) >= 25:
+            break
 
     owns_conn = conn is None
     active_conn = conn if conn is not None else get_connection(env_path=env_path)
@@ -603,6 +631,15 @@ def search_chunks_full_text(
                 clauses.append("document_id = ANY(%s::varchar[])")
                 filter_params.append(allowed_list)
 
+            anchor_boost_sql = ""
+            anchor_params = []
+            for anc in anchors:
+                anchor_boost_sql += "\n                        + 2.5 * COALESCE(ts_rank(to_tsvector('english', content), phraseto_tsquery('english', %s), 32), 0.0)"
+                anchor_params.append(anc)
+            for bg in bigrams:
+                anchor_boost_sql += "\n                        + 1.2 * COALESCE(ts_rank(to_tsvector('english', content), phraseto_tsquery('english', %s), 32), 0.0)"
+                anchor_params.append(bg)
+
             sql_q = f"""
                 SELECT
                     chunk_id,
@@ -614,8 +651,8 @@ def search_chunks_full_text(
                     page_numbers,
                     quality_status,
                     (
-                        ts_rank(to_tsvector('english', content), websearch_to_tsquery('english', %s))
-                        + COALESCE(ts_rank(to_tsvector('english', content), plainto_tsquery('english', %s)), 0.0)
+                        ts_rank(to_tsvector('english', content), websearch_to_tsquery('english', %s), 32)
+                        + COALESCE(ts_rank(to_tsvector('english', content), plainto_tsquery('english', %s), 32), 0.0){anchor_boost_sql}
                     ) AS rank_score,
                     left(content, 240) AS preview
                 FROM chunks
@@ -623,7 +660,7 @@ def search_chunks_full_text(
                 ORDER BY rank_score DESC, page_numbers ASC, chunk_id ASC
                 LIMIT %s;
             """
-            exec_params = [or_query, clean_query, or_query] + filter_params + [int(limit)]
+            exec_params = [or_query, clean_query] + anchor_params + [or_query] + filter_params + [int(limit)]
             cur.execute(sql_q, exec_params)
             rows = cur.fetchall()
             cols = [d[0] for d in cur.description]
@@ -727,7 +764,10 @@ def fetch_document_metadata_catalog(env_path=None, conn=None):
                     d.document_id,
                     d.original_filename,
                     d.document_type,
-                    d.total_pages,
+                    COALESCE(
+                        d.total_pages,
+                        (SELECT MAX(p) FROM chunks c2, unnest(c2.page_numbers) AS p WHERE c2.document_id = d.document_id)
+                    ) AS total_pages,
                     d.metadata AS document_metadata,
                     d.created_at,
                     d.updated_at,
@@ -782,6 +822,40 @@ def fetch_chunks_by_ids(chunk_ids, env_path=None, conn=None):
             rows = cur.fetchall()
             cols = [d[0] for d in cur.description]
             return {rec["chunk_id"]: rec for rec in _rows_to_chunk_dicts(rows, cols)}
+    finally:
+        if owns_conn:
+            active_conn.close()
+
+
+def fetch_chunks_by_document_pages(doc_page_pairs, content_type=None, env_path=None, conn=None):
+    """Fetch full chunk rows for exact (document_id, physical_page_number) pairs without modifying indexes."""
+    clean_pairs = sorted({
+        (str(doc_id).strip(), int(pg))
+        for doc_id, pg in (doc_page_pairs or [])
+        if str(doc_id or "").strip() and int(pg) >= 1
+    })
+    if not clean_pairs:
+        return []
+    owns_conn = conn is None
+    active_conn = conn if conn is not None else get_connection(env_path=env_path)
+    try:
+        with active_conn.cursor() as cur:
+            pair_clauses = []
+            params = []
+            for did, pg in clean_pairs:
+                pair_clauses.append("(c.document_id = %s AND %s = ANY(c.page_numbers))")
+                params.extend([did, pg])
+            where_sql = "(" + " OR ".join(pair_clauses) + ")"
+            if content_type:
+                where_sql += " AND c.content_type = %s"
+                params.append(content_type)
+            cur.execute(
+                _CHUNK_WITH_DOC_SELECT + f"\nWHERE {where_sql}\nORDER BY c.document_id ASC, c.page_numbers ASC, c.chunk_id ASC;",
+                params,
+            )
+            rows = cur.fetchall()
+            cols = [d[0] for d in cur.description]
+            return _rows_to_chunk_dicts(rows, cols)
     finally:
         if owns_conn:
             active_conn.close()

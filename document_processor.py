@@ -908,18 +908,23 @@ def verify_table_financial_numbers(docling_doc):
         if df.empty or df.shape[1] < 2:
             continue
 
-        num_cols = [c for c in df.columns[1:] if str(c).strip().lower() != "note"]
-        section_sums = {col: None for col in num_cols}
-        section_has_unparsed = {col: False for col in num_cols}
-        cumulative_sums = {col: None for col in num_cols}
-        cumulative_has_unparsed = {col: False for col in num_cols}
+        num_col_indices = [
+            c_idx for c_idx in range(1, df.shape[1])
+            if str(df.columns[c_idx]).strip().lower() != "note"
+        ]
+        section_sums = {c_idx: None for c_idx in num_col_indices}
+        section_has_unparsed = {c_idx: False for c_idx in num_col_indices}
+        cumulative_sums = {c_idx: None for c_idx in num_col_indices}
+        cumulative_has_unparsed = {c_idx: False for c_idx in num_col_indices}
 
         for r_idx, row in df.iterrows():
             label = str(row.iloc[0] or "").strip()
             role = _classify_table_row_role(label)
 
-            for col in num_cols:
-                raw_val = str(row[col] if col in row else "").strip()
+            for c_idx in num_col_indices:
+                col = df.columns[c_idx]
+                raw_cell = row.iloc[c_idx]
+                raw_val = "" if (raw_cell is None or raw_cell != raw_cell) else str(raw_cell).strip()
                 parsed, is_questionable = _parse_financial_number(raw_val)
 
                 if is_questionable:
@@ -941,11 +946,11 @@ def verify_table_financial_numbers(docling_doc):
                 if role == "ordinary_data":
                     if parsed is None:
                         if raw_val:
-                            section_has_unparsed[col] = True
-                            cumulative_has_unparsed[col] = True
+                            section_has_unparsed[c_idx] = True
+                            cumulative_has_unparsed[c_idx] = True
                     else:
-                        section_sums[col] = parsed if section_sums[col] is None else (section_sums[col] + parsed)
-                        cumulative_sums[col] = parsed if cumulative_sums[col] is None else (cumulative_sums[col] + parsed)
+                        section_sums[c_idx] = parsed if section_sums[c_idx] is None else (section_sums[c_idx] + parsed)
+                        cumulative_sums[c_idx] = parsed if cumulative_sums[c_idx] is None else (cumulative_sums[c_idx] + parsed)
                     continue
 
                 # Subtotal or cumulative_total row verification
@@ -963,21 +968,21 @@ def verify_table_financial_numbers(docling_doc):
                             }
                         )
                     if role == "subtotal":
-                        section_sums[col] = None
-                        section_has_unparsed[col] = False
+                        section_sums[c_idx] = None
+                        section_has_unparsed[c_idx] = False
                     continue
 
                 if role == "subtotal":
-                    expected = section_sums[col]
-                    unparsed_in_block = section_has_unparsed[col]
+                    expected = section_sums[c_idx]
+                    unparsed_in_block = section_has_unparsed[c_idx]
                     # Reset section accumulator after subtotal
-                    section_sums[col] = None
-                    section_has_unparsed[col] = False
+                    section_sums[c_idx] = None
+                    section_has_unparsed[c_idx] = False
                 else:
-                    expected = cumulative_sums[col]
-                    unparsed_in_block = cumulative_has_unparsed[col]
-                    section_sums[col] = None
-                    section_has_unparsed[col] = False
+                    expected = cumulative_sums[c_idx]
+                    unparsed_in_block = cumulative_has_unparsed[c_idx]
+                    section_sums[c_idx] = None
+                    section_has_unparsed[c_idx] = False
 
                 if expected is None or unparsed_in_block:
                     not_verifiable.append(
@@ -993,7 +998,7 @@ def verify_table_financial_numbers(docling_doc):
                     )
                 elif expected != parsed:
                     # For subtotals, also check if it matches cumulative_sum (e.g., Total spending in DEL)
-                    if role == "subtotal" and cumulative_sums[col] is not None and not cumulative_has_unparsed[col] and parsed == cumulative_sums[col]:
+                    if role == "subtotal" and cumulative_sums[c_idx] is not None and not cumulative_has_unparsed[c_idx] and parsed == cumulative_sums[c_idx]:
                         continue
                     genuine_failures.append(
                         {

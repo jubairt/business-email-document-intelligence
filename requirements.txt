@@ -1,12 +1,30 @@
-# Planned Python dependencies (do not install until approved; pin exact versions after install)
+# Verified Python runtime dependencies for Document Intelligence System
+# Web UI & FastAPI backend
 streamlit
-psycopg2-binary
-pymupdf
-pytesseract
-pillow
-sentence-transformers==5.4.1
-faiss-cpu==1.16.1
 fastapi==0.115.12
 starlette==0.46.2
-google-genai
+uvicorn
+pydantic
+
+# Configuration & database
 python-dotenv
+psycopg2-binary
+
+# PDF rendering, layout, OCR & visual processing
+pymupdf
+docling
+rapidocr
+onnxruntime
+opencv-python
+numpy
+pillow
+
+# Embeddings, vector search & system metrics
+sentence-transformers==5.4.1
+transformers
+tokenizers
+faiss-cpu==1.16.1
+psutil
+
+# Gemini LLM & Vision
+google-genai
