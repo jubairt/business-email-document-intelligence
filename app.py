@@ -49,24 +49,35 @@ if proc_result is not None:
             st.markdown(f"- **FAIL** — **{step_name}**: {step_msg}")
 
     eml_info = proc_result.get("email") or {}
-    if eml_info:
+    atts = proc_result.get("attachments") or []
+    unsup = proc_result.get("unsupported_attachments") or []
+    if eml_info or atts or unsup:
         with st.expander("Email & Attachment Details", expanded=True):
-            st.markdown(
-                f"**Subject:** {eml_info.get('subject') or 'N/A'} | "
-                f"**From:** {eml_info.get('sender') or 'N/A'} | "
-                f"**Date:** {eml_info.get('date') or 'N/A'} | "
-                f"**Document ID:** `{eml_info.get('document_id')}` | "
-                f"**Chunks Created:** {eml_info.get('chunks_created', 0)}"
-            )
-            atts = proc_result.get("attachments") or []
+            if eml_info:
+                st.markdown(
+                    f"**Subject:** {eml_info.get('subject') or 'N/A'} | "
+                    f"**From:** {eml_info.get('sender') or 'N/A'} | "
+                    f"**Date:** {eml_info.get('date') or 'N/A'} | "
+                    f"**Document ID:** `{eml_info.get('document_id')}` | "
+                    f"**Chunks Created:** {eml_info.get('chunks_created', 0)}"
+                )
             if atts:
                 st.markdown("**Attachments:**")
                 for att in atts:
+                    fmt_badge = f" (`{att.get('file_format')}`)" if att.get("file_format") else ""
+                    err_note = f" — error: {att.get('error')}" if att.get("error") else ""
                     st.markdown(
-                        f"- `{att.get('original_filename')}` — scan: `{att.get('scan_status')}` | "
+                        f"- `{att.get('original_filename')}`{fmt_badge} — scan: `{att.get('scan_status')}` | "
                         f"extraction: `{att.get('extraction_status')}` | "
                         f"chunks: `{att.get('chunks_created', 0)}` | "
-                        f"doc_id: `{att.get('document_id')}`"
+                        f"doc_id: `{att.get('document_id')}`{err_note}"
+                    )
+            if unsup:
+                st.markdown("**Skipped / Rejected Attachments:**")
+                for item in unsup:
+                    st.markdown(
+                        f"- `{item.get('original_filename') or 'unnamed'}` (`{item.get('status')}`) — "
+                        f"{item.get('reason')}"
                     )
 
     for warn in proc_result.get("warnings") or []:
@@ -125,6 +136,22 @@ if result is not None:
     if citations or retrieved:
         st.markdown("---")
         if st.checkbox("Show developer / debug evidence", value=False, key="show_dev_debug"):
+            def _debug_loc_str(rec):
+                srefs = rec.get("source_references") or {}
+                rels = rec.get("relationships") or {}
+                umeta = srefs.get("unit_metadata") or {}
+                sheet_name = rels.get("sheet_name") or umeta.get("sheet_name")
+                utype = str(umeta.get("unit_type") or "").strip().lower()
+                dtype = str(rec.get("document_type") or srefs.get("file_format") or umeta.get("file_format") or "").strip().lower()
+                if sheet_name or utype == "sheet":
+                    label = sheet_name or f"Sheet {(rec.get('page_numbers') or ['?'])[0]}"
+                    return f"sheet: `{label}`"
+                if utype in ("document", "table") or dtype in ("docx", "csv", "txt", "md"):
+                    sec = str(rec.get("section_title") or "").strip()
+                    uname = str(umeta.get("unit_name") or dtype or utype or "unit")
+                    return f"unit: `{uname}`" + (f" ({sec})" if sec and sec.lower() != uname.lower() else "")
+                return f"pages: `{rec.get('page_numbers')}`"
+
             st.subheader("Developer / Debug Evidence")
             if citations:
                 st.markdown("**Supporting Citation Traceability**")
@@ -133,7 +160,7 @@ if result is not None:
                     st.markdown(
                         f"**{idx}. {cit.get('evidence_id')} — {cit.get('citation')}** — "
                         f"doc: `{cit.get('original_filename')}` (`{cit.get('document_id')}`) | "
-                        f"pages: `{cit.get('page_numbers')}` | `chunk_id`: `{cit.get('chunk_id')}` | "
+                        f"{_debug_loc_str(cit)} | `chunk_id`: `{cit.get('chunk_id')}` | "
                         f"role: `{cit.get('context_role')}` | source: `{cit.get('retrieval_source')}` | "
                         f"RRF: `{cit.get('rrf_score')}` | extraction: `{qst}`"
                     )
@@ -141,7 +168,7 @@ if result is not None:
                 with st.expander(f"Inspect Raw Retrieved Evidence ({len(retrieved)} chunks)", expanded=False):
                     for r in retrieved:
                         st.markdown(
-                            f"**{r.get('chunk_id')}** (`{r.get('original_filename')}`, pages {r.get('page_numbers')}, "
+                            f"**{r.get('chunk_id')}** (`{r.get('original_filename')}`, {_debug_loc_str(r)}, "
                             f"type `{r.get('content_type')}`, RRF `{r.get('rrf_score')}`)"
                         )
                         st.text((r.get("content") or "")[:1200])

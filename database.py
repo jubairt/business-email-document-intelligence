@@ -945,7 +945,7 @@ def fetch_email_thread_chunks(exclude_document_ids=None, limit=100, env_path=Non
 
 
 def run_stage11_validation(env_path=None):
-    """Execute all 18 Stage 11 database validation checks against PostgreSQL and Stage 10 files."""
+    """Execute scoped Stage 11 validation checks for Financial.pdf plus global database integrity checks."""
     settings = config.load_env_settings(env_path=env_path)
     chunks_dir = settings["chunks_dir"]
     stage10_files = [
@@ -958,10 +958,11 @@ def run_stage11_validation(env_path=None):
 
     raw_chunks = json.loads((chunks_dir / "all_chunks.json").read_text(encoding="utf-8"))["chunks"]
     expected_count = len(raw_chunks)
+    target_doc = raw_chunks[0]["document_id"]
     by_id_json = {c["chunk_id"]: c for c in raw_chunks}
 
     checks = {}
-    details = {}
+    details = {"scoped_document_id": target_doc}
 
     # 1 & 2. Connection & Schema initialization
     ensure_database_exists(env_path=env_path)
@@ -971,28 +972,55 @@ def run_stage11_validation(env_path=None):
     checks["2_schema_init_succeeds"] = True
 
     try:
-        # 3 & 4. Initial ingestion
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM chunks WHERE document_id <> %s;", (target_doc,))
+            other_docs_chunks_before = cur.fetchone()[0]
+
+        # 3 & 4. Initial ingestion (idempotent upsert scoped to Stage 11 Financial.pdf chunks)
         ing1 = ingest_chunks(env_path=env_path)
         details["initial_ingestion"] = ing1
 
         with conn.cursor() as cur:
-            # Check documents & chunks counts and duplicates
+            # Global document & chunk counts plus scoped Stage 11 document check
             cur.execute("SELECT COUNT(*), COUNT(DISTINCT document_id) FROM documents;")
             doc_total, doc_distinct = cur.fetchone()
-            cur.execute("SELECT COUNT(*), COUNT(DISTINCT chunk_id) FROM chunks;")
-            chk_total, chk_distinct = cur.fetchone()
-            checks["3_documents_registered"] = (doc_total >= 1 and doc_total == doc_distinct)
-            checks["4_all_chunks_ingested"] = (chk_total == expected_count)
-            checks["5_no_duplicate_chunk_ids"] = (chk_total == chk_distinct)
+            cur.execute("SELECT COUNT(*) FROM documents WHERE document_id = %s;", (target_doc,))
+            target_doc_exists = cur.fetchone()[0]
 
-            # 6, 7, 8, 9, 10, 11, 16, 17. Content, JSONB, parent-child, source-to-chunk, pages, status preservation, non-truncation
+            cur.execute("SELECT COUNT(*), COUNT(DISTINCT chunk_id) FROM chunks;")
+            chk_global_1, chk_global_distinct_1 = cur.fetchone()
+            cur.execute("SELECT COUNT(*), COUNT(DISTINCT chunk_id) FROM chunks WHERE document_id = %s;", (target_doc,))
+            chk_scoped_total, chk_scoped_distinct = cur.fetchone()
+            cur.execute("SELECT COUNT(*) FROM chunks WHERE document_id <> %s;", (target_doc,))
+            other_docs_chunks_mid = cur.fetchone()[0]
+
+            # Global integrity checks (never hardcoding total chunk count)
+            cur.execute(
+                "SELECT COUNT(*) FROM chunks c LEFT JOIN documents d ON c.document_id = d.document_id WHERE d.document_id IS NULL;"
+            )
+            orphan_chunks = cur.fetchone()[0]
+            cur.execute(
+                "SELECT COUNT(*) FROM chunks WHERE content IS NULL OR length(trim(content)) = 0 OR array_length(page_numbers, 1) IS NULL;"
+            )
+            invalid_required_fields = cur.fetchone()[0]
+
+            checks["3_documents_registered"] = (target_doc_exists == 1 and doc_total >= 1 and doc_total == doc_distinct)
+            checks["4_all_chunks_ingested"] = (chk_scoped_total == expected_count and chk_scoped_distinct == expected_count)
+            checks["5_no_duplicate_chunk_ids"] = (chk_global_1 == chk_global_distinct_1)
+            checks["global_no_orphan_chunks"] = (orphan_chunks == 0)
+            checks["global_valid_chunk_fields"] = (invalid_required_fields == 0)
+            checks["global_unrelated_docs_preserved"] = (other_docs_chunks_mid == other_docs_chunks_before)
+
+            # 6, 7, 8, 9, 10, 11, 16, 17. Content, JSONB, parent-child, source-to-chunk, pages, status preservation (scoped to target_doc)
             cur.execute(
                 """
                 SELECT chunk_id, parent_id, content, section_path, page_numbers,
                        source_element_ids, source_references, bounding_boxes,
                        relationships, quality_status, extraction_provenance
-                FROM chunks;
-                """
+                FROM chunks
+                WHERE document_id = %s;
+                """,
+                (target_doc,),
             )
             db_rows = cur.fetchall()
             content_mismatches = 0
@@ -1046,19 +1074,37 @@ def run_stage11_validation(env_path=None):
 
             # 13. Idempotency re-run test
             ing2 = ingest_chunks(env_path=env_path)
+            cur.execute("SELECT COUNT(*), COUNT(DISTINCT chunk_id) FROM chunks WHERE document_id = %s;", (target_doc,))
+            chk_scoped_2, chk_scoped_distinct_2 = cur.fetchone()
             cur.execute("SELECT COUNT(*), COUNT(DISTINCT chunk_id) FROM chunks;")
-            chk_total_2, chk_distinct_2 = cur.fetchone()
-            checks["13_rerun_idempotent_no_duplicates"] = (chk_total_2 == expected_count and chk_total_2 == chk_distinct_2)
+            chk_global_2, chk_global_distinct_2 = cur.fetchone()
+            checks["13_rerun_idempotent_no_duplicates"] = (
+                chk_scoped_2 == expected_count
+                and chk_scoped_2 == chk_scoped_distinct_2
+                and chk_global_2 == chk_global_1
+                and chk_global_2 == chk_global_distinct_2
+            )
             details["idempotent_rerun"] = ing2
+            details["global_documents_count"] = doc_total
+            details["global_chunks_count"] = chk_global_2
+            details["scoped_chunks_count"] = chk_scoped_2
 
-            # 14. Selective update/regeneration on one target page leaves unrelated pages untouched
-            target_doc = raw_chunks[0]["document_id"]
+            # 14. Selective update/regeneration on one target page leaves unrelated pages & unrelated documents untouched
             p20_orig = [c for c in raw_chunks if c["page_numbers"] == [20]]
             upd_res = update_chunks_for_pages(target_doc, [20], p20_orig, env_path=env_path)
-            cur.execute("SELECT COUNT(*) FROM chunks WHERE NOT (page_numbers && ARRAY[20]::int[]);")
+            cur.execute(
+                "SELECT COUNT(*) FROM chunks WHERE document_id = %s AND NOT (page_numbers && ARRAY[20]::int[]);",
+                (target_doc,),
+            )
             unrelated_after = cur.fetchone()[0]
+            cur.execute("SELECT COUNT(*) FROM chunks WHERE document_id <> %s;", (target_doc,))
+            other_docs_chunks_after = cur.fetchone()[0]
             expected_unrelated = len([c for c in raw_chunks if 20 not in c["page_numbers"]])
-            checks["14_update_selected_pages_preserves_unrelated"] = (unrelated_after == expected_unrelated and upd_res["deleted_stale_count"] == 0)
+            checks["14_update_selected_pages_preserves_unrelated"] = (
+                unrelated_after == expected_unrelated
+                and upd_res["deleted_stale_count"] == 0
+                and other_docs_chunks_after == other_docs_chunks_before
+            )
             details["selective_update_test"] = upd_res
 
             # 15. Verify expected indexes exist

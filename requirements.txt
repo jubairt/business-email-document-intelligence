@@ -10,7 +10,7 @@ pydantic
 python-dotenv
 psycopg2-binary
 
-# PDF rendering, layout, OCR & visual processing
+# PDF & multi-format document extraction, OCR & visual processing
 pymupdf
 docling
 rapidocr
@@ -18,6 +18,9 @@ onnxruntime
 opencv-python
 numpy
 pillow
+python-docx
+openpyxl
+filetype
 
 # Embeddings, vector search & system metrics
 sentence-transformers==5.4.1

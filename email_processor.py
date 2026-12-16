@@ -59,8 +59,8 @@ def extract_email_bodies(msg, warnings):
         if part.is_multipart():
             continue
 
-        # Skip attachments so we only collect the email message text
-        if part.get_content_disposition() == "attachment":
+        # Skip attachments and named parts (even when inline) so they are not duplicated in the body
+        if part.get_content_disposition() == "attachment" or part.get_filename():
             continue
 
         content_type = part.get_content_type()
@@ -88,11 +88,226 @@ def extract_email_bodies(msg, warnings):
     }
 
 
-def extract_pdf_attachments(msg, output_dir, warnings, errors):
-    """Find PDF attachments in MIME parts, save them to output_dir, and hash them."""
+SUPPORTED_ATTACHMENT_EXTENSIONS = {
+    ".pdf": "pdf",
+    ".docx": "docx",
+    ".xlsx": "xlsx",
+    ".csv": "csv",
+    ".txt": "txt",
+    ".md": "md",
+}
+
+SUPPORTED_MIME_TO_FORMAT = {
+    "application/pdf": "pdf",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+    "text/csv": "csv",
+    "application/csv": "csv",
+    "application/vnd.ms-excel": "csv",
+    "text/plain": "txt",
+    "text/markdown": "md",
+    "text/x-markdown": "md",
+}
+
+DANGEROUS_ATTACHMENT_EXTENSIONS = {
+    ".exe", ".dll", ".bat", ".cmd", ".ps1", ".vbs", ".vbe",
+    ".js", ".jse", ".wsf", ".wsh", ".scr", ".com", ".pif",
+    ".msi", ".msp", ".hta", ".cpl", ".jar", ".docm", ".xlsm", ".pptm",
+}
+
+DEFAULT_MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024  # 50 MB per attachment
+
+
+def identify_attachment_format(original_filename, content_type, payload=None):
+    """Identify an attachment's canonical format using extension, MIME type, and signature.
+
+    Returns (file_format, reason) where file_format is one of
+    {'pdf', 'docx', 'xlsx', 'csv', 'txt', 'md'} or None if unsupported/blocked.
+    """
+    filename_str = str(original_filename or "").strip()
+    ext = Path(filename_str).suffix.lower() if filename_str else ""
+    mime = str(content_type or "").split(";")[0].strip().lower()
+
+    if ext in DANGEROUS_ATTACHMENT_EXTENSIONS:
+        return None, f"Blocked dangerous or macro-enabled attachment extension '{ext}'."
+
+    if ext == ".xls" or (
+        mime == "application/vnd.ms-excel"
+        and ext != ".csv"
+        and payload is not None
+        and bytes(payload).startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+    ):
+        return None, "Legacy binary .xls format is not supported in Phase 1; convert to .xlsx or .csv."
+
+    if ext in SUPPORTED_ATTACHMENT_EXTENSIONS:
+        ext_fmt = SUPPORTED_ATTACHMENT_EXTENSIONS[ext]
+        mime_fmt = SUPPORTED_MIME_TO_FORMAT.get(mime)
+        # Disallow incompatible explicit MIME vs extension mismatches while allowing generic/plain MIME types
+        generic_mimes = {
+            "",
+            "application/octet-stream",
+            "binary/octet-stream",
+            "application/download",
+            "text/plain",
+        }
+        if mime_fmt and mime_fmt != ext_fmt and mime not in generic_mimes:
+            # Windows often labels .csv as application/vnd.ms-excel (already mapped to csv above)
+            return None, (
+                f"Mismatched MIME type '{mime}' for extension '{ext}'."
+            )
+        return ext_fmt, None
+
+    if ext:
+        return None, f"Unsupported attachment extension '{ext}' (MIME '{mime or 'unknown'}')."
+
+    if mime in SUPPORTED_MIME_TO_FORMAT:
+        if mime == "application/vnd.ms-excel":
+            return None, "Ambiguous MIME 'application/vnd.ms-excel' without '.csv' extension."
+        return SUPPORTED_MIME_TO_FORMAT[mime], None
+
+    return None, f"Unsupported attachment MIME type '{mime or 'unknown'}'."
+
+
+def _validate_attachment_signature(file_format, payload, filename_label):
+    """Validate basic file signature consistency and block disguised binaries/macros.
+
+    Returns (is_valid, error_message, warnings_list).
+    """
+    import io
+    import zipfile
+
+    notes = []
+    if not payload:
+        return False, f"Attachment '{filename_label}' is empty and was skipped.", notes
+
+    head = payload[:32]
+    # Reject disguised executable binaries across all document formats
+    if head.startswith(b"MZ") or head.startswith(b"\x7fELF") or head[:4] in (
+        b"\xca\xfe\xba\xbe",
+        b"\xfe\xed\xfa\xce",
+        b"\xfe\xed\xfa\xcf",
+        b"\xcf\xfa\xed\xfe",
+    ):
+        return (
+            False,
+            f"Attachment '{filename_label}' has an executable binary signature disguised as '{file_format}'.",
+            notes,
+        )
+
+    guessed_mime = None
+    try:
+        import filetype
+        kind = filetype.guess(payload)
+        if kind is not None:
+            guessed_mime = kind.mime
+    except Exception:
+        guessed_mime = None
+
+    if file_format == "pdf":
+        if not payload.lstrip().startswith(b"%PDF"):
+            return (
+                False,
+                f"Attachment '{filename_label}' does not contain valid PDF data.",
+                notes,
+            )
+        if guessed_mime and guessed_mime != "application/pdf":
+            return (
+                False,
+                f"Attachment '{filename_label}' signature matched '{guessed_mime}' instead of PDF.",
+                notes,
+            )
+        return True, None, notes
+
+    if file_format in ("docx", "xlsx"):
+        # OLE2 container may be encrypted/password-protected OOXML — allow extractor to report cleanly
+        if head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+            notes.append(
+                f"Attachment '{filename_label}' uses an OLE2 wrapper (possibly password-protected); extractor will verify."
+            )
+            return True, None, notes
+
+        # Reject completely unrelated detected binary formats (e.g. PNG/ELF/PDF renamed to .docx)
+        if guessed_mime and guessed_mime not in (
+            "application/zip",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ):
+            return (
+                False,
+                f"Attachment '{filename_label}' has signature '{guessed_mime}' and is not a valid {file_format.upper()} archive.",
+                notes,
+            )
+
+        if zipfile.is_zipfile(io.BytesIO(payload)):
+            try:
+                with zipfile.ZipFile(io.BytesIO(payload)) as zf:
+                    names = set(zf.namelist())
+                    lower_names = {n.lower() for n in names}
+                    if any(n.endswith("vbaproject.bin") for n in lower_names):
+                        return (
+                            False,
+                            f"Attachment '{filename_label}' contains embedded VBA macros and was blocked.",
+                            notes,
+                        )
+                    if file_format == "docx" and "word/document.xml" not in lower_names:
+                        notes.append(
+                            f"Attachment '{filename_label}' ZIP archive lacks 'word/document.xml'; extractor will validate."
+                        )
+                    elif file_format == "xlsx" and "xl/workbook.xml" not in lower_names:
+                        notes.append(
+                            f"Attachment '{filename_label}' ZIP archive lacks 'xl/workbook.xml'; extractor will validate."
+                        )
+            except Exception as exc:
+                notes.append(
+                    f"Attachment '{filename_label}' OOXML structure check failed ({exc}); extractor will handle safely."
+                )
+        else:
+            notes.append(
+                f"Attachment '{filename_label}' is not a valid ZIP OOXML container; extractor will handle safely."
+            )
+        return True, None, notes
+
+    if file_format in ("csv", "txt", "md"):
+        if guessed_mime is not None:
+            return (
+                False,
+                f"Attachment '{filename_label}' contains binary '{guessed_mime}' data instead of plain {file_format.upper()} text.",
+                notes,
+            )
+        has_utf16_bom = payload.startswith(b"\xff\xfe") or payload.startswith(b"\xfe\xff")
+        if b"\x00" in payload and not has_utf16_bom:
+            return (
+                False,
+                f"Attachment '{filename_label}' contains unexpected NUL binary bytes for a {file_format.upper()} file.",
+                notes,
+            )
+        return True, None, notes
+
+    return False, f"Unsupported format '{file_format}'.", notes
+
+
+def extract_attachments(
+    msg,
+    output_dir,
+    warnings,
+    errors,
+    allowed_formats=None,
+    max_attachment_bytes=DEFAULT_MAX_ATTACHMENT_BYTES,
+):
+    """Find supported attachments in MIME parts, validate, save to output_dir, and hash them.
+
+    Returns (attachments, attachment_hashes, unsupported_attachments).
+    """
     attachments = []
     attachment_hashes = {}
-    pdf_index = 0
+    unsupported_attachments = []
+    att_index = 0
+
+    target_formats = (
+        set(allowed_formats)
+        if allowed_formats is not None
+        else set(SUPPORTED_ATTACHMENT_EXTENSIONS.values())
+    )
 
     Path(output_dir).mkdir(parents=True, exist_ok=True)
 
@@ -100,45 +315,116 @@ def extract_pdf_attachments(msg, output_dir, warnings, errors):
         if part.is_multipart():
             continue
 
-        content_type = part.get_content_type()
-        disposition = part.get_content_disposition()
+        content_type = str(part.get_content_type() or "").strip().lower()
+        disposition = str(part.get_content_disposition() or "").strip().lower() or None
         original_filename = part.get_filename()
 
-        is_pdf_type = content_type == "application/pdf"
-        is_pdf_name = bool(
-            original_filename and original_filename.lower().endswith(".pdf")
+        # Skip inline body parts (text/plain or text/html without filename or attachment disposition)
+        is_explicit_doc_mime = content_type in (
+            "application/pdf",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
-        is_attachment = disposition == "attachment" or original_filename is not None
-
-        # Only process parts that are PDFs or PDF-named attachments
-        if not (is_pdf_type or (is_attachment and is_pdf_name)):
+        is_attachment_part = (
+            disposition == "attachment"
+            or bool(original_filename)
+            or is_explicit_doc_mime
+        )
+        if not is_attachment_part:
             continue
-
-        pdf_index += 1
-        if not original_filename:
-            warnings.append(
-                f"Attachment #{pdf_index} has no filename; using fallback name."
-            )
-
-        safe_name = make_safe_filename(
-            original_filename, f"attachment_{pdf_index}.pdf"
-        )
-        if not safe_name.lower().endswith(".pdf"):
-            safe_name = f"{safe_name}.pdf"
 
         try:
             payload = part.get_payload(decode=True)
         except Exception as exc:
-            errors.append(f"Failed to decode attachment '{safe_name}': {exc}")
+            label = original_filename or f"attachment_{att_index + 1}"
+            errors.append(f"Failed to decode attachment '{label}': {exc}")
+            unsupported_attachments.append(
+                {
+                    "original_filename": original_filename or "",
+                    "content_type": content_type,
+                    "status": "REJECTED",
+                    "reason": f"MIME decode failure: {exc}",
+                }
+            )
             continue
+
+        file_format, format_reason = identify_attachment_format(
+            original_filename, content_type, payload=payload
+        )
+        if file_format is None or file_format not in target_formats:
+            reason = format_reason or f"Format '{file_format}' is not enabled."
+            label = original_filename or content_type or "unnamed_attachment"
+            if allowed_formats is None:
+                warnings.append(f"Skipped unsupported/blocked attachment '{label}': {reason}")
+                unsupported_attachments.append(
+                    {
+                        "original_filename": original_filename or "",
+                        "content_type": content_type,
+                        "detected_format": file_format,
+                        "status": "BLOCKED" if Path(str(original_filename or "")).suffix.lower() in DANGEROUS_ATTACHMENT_EXTENSIONS else "UNSUPPORTED",
+                        "reason": reason,
+                    }
+                )
+            continue
+
+        att_index += 1
+        ext = f".{file_format}"
+        if not original_filename:
+            warnings.append(
+                f"Attachment #{att_index} has no filename; using fallback name."
+            )
+
+        safe_name = make_safe_filename(
+            original_filename, f"attachment_{att_index}{ext}"
+        )
+        if not safe_name.lower().endswith(ext):
+            safe_name = f"{safe_name}{ext}"
 
         if not payload:
-            errors.append(f"Attachment '{safe_name}' is empty and was skipped.")
+            msg_err = f"Attachment '{safe_name}' is empty and was skipped."
+            errors.append(msg_err)
+            unsupported_attachments.append(
+                {
+                    "original_filename": original_filename or "",
+                    "content_type": content_type,
+                    "detected_format": file_format,
+                    "status": "REJECTED",
+                    "reason": msg_err,
+                }
+            )
             continue
 
-        if not payload.lstrip().startswith(b"%PDF"):
-            errors.append(
-                f"Attachment '{safe_name}' does not contain valid PDF data."
+        if max_attachment_bytes and len(payload) > int(max_attachment_bytes):
+            msg_err = (
+                f"Attachment '{safe_name}' exceeds size limit "
+                f"({len(payload)} bytes > {int(max_attachment_bytes)} bytes)."
+            )
+            errors.append(msg_err)
+            unsupported_attachments.append(
+                {
+                    "original_filename": original_filename or "",
+                    "content_type": content_type,
+                    "detected_format": file_format,
+                    "status": "REJECTED",
+                    "reason": msg_err,
+                }
+            )
+            continue
+
+        sig_ok, sig_err, sig_notes = _validate_attachment_signature(
+            file_format, payload, safe_name
+        )
+        warnings.extend(sig_notes)
+        if not sig_ok:
+            errors.append(sig_err)
+            unsupported_attachments.append(
+                {
+                    "original_filename": original_filename or "",
+                    "content_type": content_type,
+                    "detected_format": file_format,
+                    "status": "REJECTED",
+                    "reason": sig_err,
+                }
             )
             continue
 
@@ -158,16 +444,25 @@ def extract_pdf_attachments(msg, output_dir, warnings, errors):
                 "saved_filename": save_path.name,
                 "saved_path": str(save_path),
                 "content_type": content_type,
+                "file_format": file_format,
                 "size_bytes": len(payload),
                 "sha256": file_hash,
             }
         )
 
+    return attachments, attachment_hashes, unsupported_attachments
+
+
+def extract_pdf_attachments(msg, output_dir, warnings, errors):
+    """Backward-compatible helper that finds only PDF attachments in MIME parts."""
+    attachments, attachment_hashes, _ = extract_attachments(
+        msg, output_dir, warnings, errors, allowed_formats={"pdf"}
+    )
     return attachments, attachment_hashes
 
 
-def process_eml(eml_path, output_dir="data"):
-    """Read an .eml file, extract metadata, body, and PDF attachments with hashes."""
+def process_eml(eml_path, output_dir="data", max_attachment_bytes=DEFAULT_MAX_ATTACHMENT_BYTES):
+    """Read an .eml file, extract metadata, body, and supported attachments with hashes."""
     warnings = []
     errors = []
 
@@ -191,6 +486,7 @@ def process_eml(eml_path, output_dir="data"):
         },
         "attachments": [],
         "attachment_hashes": {},
+        "unsupported_attachments": [],
         "warnings": warnings,
         "errors": errors,
     }
@@ -235,11 +531,16 @@ def process_eml(eml_path, output_dir="data"):
     }
 
     result["body"] = extract_email_bodies(msg, warnings)
-    attachments, attachment_hashes = extract_pdf_attachments(
-        msg, output_dir, warnings, errors
+    attachments, attachment_hashes, unsupported_attachments = extract_attachments(
+        msg,
+        output_dir,
+        warnings,
+        errors,
+        max_attachment_bytes=max_attachment_bytes,
     )
     result["attachments"] = attachments
     result["attachment_hashes"] = attachment_hashes
+    result["unsupported_attachments"] = unsupported_attachments
     result["success"] = len(errors) == 0
 
     return result

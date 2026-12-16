@@ -414,6 +414,79 @@ def _extract_pdf_attachment_to_chunks(
     return doc_row, all_chunks
 
 
+def _extract_non_pdf_attachment_to_chunks(
+    file_path,
+    original_filename,
+    file_sha256,
+    file_format,
+    mime_type,
+    email_link_meta,
+):
+    """Extract a DOCX, XLSX, CSV, TXT, or MD attachment into common units and chunk via Stage 10."""
+    doc_id = file_sha256[:16]
+    ext_res = document_processor.extract_document_units(
+        file_path,
+        file_format=file_format,
+        original_filename=original_filename,
+        file_sha256=file_sha256,
+        mime_type=mime_type,
+        document_id=doc_id,
+    )
+    if not ext_res.get("success"):
+        raise RuntimeError(
+            ext_res.get("error") or f"Failed to extract {file_format.upper()} attachment '{original_filename}'."
+        )
+
+    unit_records = ext_res.get("unit_records") or []
+    total_units = int(ext_res.get("total_units") or len(unit_records) or 1)
+    extraction_statuses = []
+    unit_summaries = []
+    all_chunks = []
+
+    for u_rec in unit_records:
+        extraction_statuses.append(
+            (u_rec.get("quality_and_uncertainty") or {}).get("extraction_status") or "COMPLETE"
+        )
+        u_meta = u_rec.get("unit_metadata") or {}
+        unit_summaries.append(
+            {
+                "unit_index": u_rec.get("physical_page_number"),
+                "unit_type": u_meta.get("unit_type"),
+                "unit_name": u_meta.get("unit_name"),
+                "sheet_name": u_meta.get("sheet_name"),
+            }
+        )
+        pg_chunks, _ex, _exc = chunker.chunk_single_page(u_rec)
+        for ch in pg_chunks:
+            srefs = dict(ch.get("source_references") or {})
+            srefs["parent_email"] = dict(email_link_meta)
+            if "file_format" not in srefs:
+                srefs["file_format"] = file_format
+            if "unit_metadata" not in srefs and u_meta:
+                srefs["unit_metadata"] = dict(u_meta)
+            ch["source_references"] = srefs
+        all_chunks.extend(pg_chunks)
+
+    doc_row = {
+        "document_id": doc_id,
+        "original_filename": original_filename,
+        "document_type": file_format,
+        "source_hash": file_sha256,
+        "source_file_reference": str(Path(file_path).resolve()),
+        "total_pages": total_units,
+        "metadata": {
+            "schema_version": f"multiformat_{file_format}_attachment_v1",
+            "file_format": file_format,
+            "mime_type": ext_res.get("mime_type") or mime_type,
+            "parent_email": dict(email_link_meta),
+            "extraction_statuses": extraction_statuses,
+            "units": unit_summaries,
+            "warnings": ext_res.get("warnings") or [],
+        },
+    }
+    return doc_row, all_chunks, (ext_res.get("warnings") or [])
+
+
 def process_email_file(
     eml_path,
     env_path=None,
@@ -423,7 +496,7 @@ def process_email_file(
     status_callback=None,
     use_docling_for_scanned=True,
 ):
-    """Run complete Stage 16 workflow: EML -> Security Scan -> PDF Extract -> Stage 10 Chunk -> PostgreSQL -> FAISS Sync."""
+    """Run complete Stage 16 multi-format workflow: EML -> Security Scan -> Format Extract -> Stage 10 Chunk -> PostgreSQL -> FAISS Sync."""
     def _emit(step_name, state, message):
         entry = {"step": step_name, "status": state, "message": message}
         stages.append(entry)
@@ -444,6 +517,7 @@ def process_email_file(
         "stages": stages,
         "email": None,
         "attachments": [],
+        "unsupported_attachments": [],
         "faiss_sync": None,
         "warnings": warnings,
         "errors": errors,
@@ -471,10 +545,12 @@ def process_email_file(
     att_out_dir = upload_work_dir / "attachments"
     att_out_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Extract email metadata, body, and PDF attachments
+    # 1. Extract email metadata, body, and supported attachments
     eml_out = email_processor.process_eml(eml_file, output_dir=att_out_dir)
     warnings.extend(eml_out.get("warnings") or [])
     errors.extend(eml_out.get("errors") or [])
+    unsupported_list = list(eml_out.get("unsupported_attachments") or [])
+    result["unsupported_attachments"] = unsupported_list
 
     if not eml_out.get("eml_sha256") or (not eml_out.get("success") and not eml_out.get("body", {}).get("plain_text") and not eml_out.get("attachments")):
         _emit("Email details extracted", "FAILED", "; ".join(errors) or "Failed parsing email.")
@@ -529,16 +605,27 @@ def process_email_file(
     safe_to_extract = []
 
     if not raw_attachments:
-        _emit("Attachment security scan completed", "PASS", "No PDF attachments to scan.")
+        if unsupported_list:
+            _emit(
+                "Attachment security scan completed",
+                "WARN",
+                f"No supported attachments to scan ({len(unsupported_list)} unsupported/blocked attachment(s) skipped).",
+            )
+        else:
+            _emit("Attachment security scan completed", "PASS", "No supported attachments to scan.")
     else:
         blocked_count = 0
         for att in raw_attachments:
             scan_res = scanner(att["saved_path"])
             safe = security.is_safe_to_process(scan_res)
+            att_name = att.get("original_filename") or att.get("saved_filename")
+            att_fmt = att.get("file_format") or Path(att_name or "").suffix.lower().lstrip(".") or "unknown"
             att_record = {
-                "original_filename": att.get("original_filename") or att.get("saved_filename"),
+                "original_filename": att_name,
                 "saved_path": att.get("saved_path"),
                 "sha256": att.get("sha256"),
+                "file_format": att_fmt,
+                "content_type": att.get("content_type"),
                 "scan_status": scan_res.get("status"),
                 "safe_to_process": safe,
                 "scan_reason": scan_res.get("reason") or scan_res.get("error"),
@@ -558,11 +645,12 @@ def process_email_file(
                 )
         _emit(
             "Attachment security scan completed",
-            "WARN" if blocked_count else "PASS",
-            f"Scanned {len(raw_attachments)} attachment(s): {len(safe_to_extract)} CLEAN, {blocked_count} blocked/failed.",
+            "WARN" if (blocked_count or unsupported_list) else "PASS",
+            f"Scanned {len(raw_attachments)} attachment(s): {len(safe_to_extract)} CLEAN, {blocked_count} blocked/failed"
+            + (f", {len(unsupported_list)} unsupported/rejected." if unsupported_list else "."),
         )
 
-    # 4 & 5. Extract and Stage-10 chunk safe PDF attachments
+    # 4 & 5. Extract and Stage-10 chunk safe attachments (PDF, DOCX, XLSX, CSV, TXT, MD)
     docs_and_chunks_to_store = []
     total_att_chunks = 0
     att_extract_failures = 0
@@ -578,15 +666,29 @@ def process_email_file(
             )
             continue
 
+        fmt = (att.get("file_format") or att_rec.get("file_format") or "").lower()
         try:
-            att_doc_row, att_chunks = _extract_pdf_attachment_to_chunks(
-                att["saved_path"],
-                att_rec["original_filename"],
-                att["sha256"],
-                email_link_meta,
-                upload_work_dir,
-                use_docling_for_scanned=use_docling_for_scanned,
-            )
+            if fmt == "pdf":
+                att_doc_row, att_chunks = _extract_pdf_attachment_to_chunks(
+                    att["saved_path"],
+                    att_rec["original_filename"],
+                    att["sha256"],
+                    email_link_meta,
+                    upload_work_dir,
+                    use_docling_for_scanned=use_docling_for_scanned,
+                )
+            elif fmt in ("docx", "xlsx", "csv", "txt", "md"):
+                att_doc_row, att_chunks, ext_warnings = _extract_non_pdf_attachment_to_chunks(
+                    att["saved_path"],
+                    att_rec["original_filename"],
+                    att["sha256"],
+                    fmt,
+                    att.get("content_type"),
+                    email_link_meta,
+                )
+                warnings.extend(ext_warnings)
+            else:
+                raise ValueError(f"Unsupported safe attachment format '{fmt}'.")
             att_rec["document_id"] = att_doc_row["document_id"]
             att_rec["chunks_created"] = len(att_chunks)
             att_rec["extraction_status"] = "EXTRACTED"
@@ -600,13 +702,15 @@ def process_email_file(
 
     _emit(
         "Document extraction completed",
-        "WARN" if (att_extract_failures or errors) else "PASS",
-        f"Extracted {len(docs_and_chunks_to_store)} new safe PDF(s) ({att_extract_failures} failed).",
+        "WARN" if (att_extract_failures or errors or unsupported_list) else "PASS",
+        f"Extracted {len(docs_and_chunks_to_store)} new safe attachment(s) ({att_extract_failures} failed).",
     )
 
     # Build email chunks and include linked attachment document IDs cleanly
     eml_doc_row, eml_chunks = _build_email_doc_and_chunks(eml_out)
     eml_doc_row["metadata"]["attachment_document_ids"] = [r["document_id"] for r in scanned_attachments if r.get("document_id")]
+    if unsupported_list:
+        eml_doc_row["metadata"]["unsupported_attachments"] = unsupported_list
     total_chunks_built = len(eml_chunks) + total_att_chunks
     _emit(
         "Chunking completed",

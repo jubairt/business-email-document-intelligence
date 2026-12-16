@@ -9,6 +9,7 @@ from importlib import metadata as importlib_metadata
 import json
 import os
 from pathlib import Path
+import re
 import time
 
 import pymupdf
@@ -2623,6 +2624,1065 @@ def validate_canonical_dataset(
     }
     atomic_write_json(out_root / "stage9_validation_report.json", report)
     return report
+
+
+# ==============================================================================
+# MULTI-FORMAT DOCUMENT EXTRACTION (DOCX, XLSX, CSV, TXT, MD)
+# ==============================================================================
+
+MULTI_FORMAT_MIME_TYPES = {
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "csv": "text/csv",
+    "txt": "text/plain",
+    "md": "text/markdown",
+}
+
+
+def _decode_text_bytes(raw_bytes):
+    """Decode raw bytes into Unicode text with BOM awareness and encoding fallbacks."""
+    if not raw_bytes:
+        return "", "utf-8"
+
+    if raw_bytes.startswith(b"\xef\xbb\xbf"):
+        return raw_bytes.decode("utf-8-sig", errors="replace"), "utf-8-sig"
+    if raw_bytes.startswith(b"\xff\xfe") or raw_bytes.startswith(b"\xfe\xff"):
+        return raw_bytes.decode("utf-16", errors="replace"), "utf-16"
+
+    for enc in ("utf-8", "cp1252", "latin-1"):
+        try:
+            return raw_bytes.decode(enc), enc
+        except UnicodeDecodeError:
+            continue
+    return raw_bytes.decode("utf-8", errors="replace"), "utf-8-replace"
+
+
+def _escape_md_cell(value):
+    """Normalize a table cell for Markdown display without dropping numeric content."""
+    if value is None:
+        return ""
+    text = str(value).replace("\r\n", "\n").replace("\r", "\n")
+    text = " ".join(part.strip() for part in text.splitlines() if part.strip())
+    return text.replace("|", "\\|")
+
+
+def _rows_to_markdown_table(headers, rows):
+    """Render headers and rows into a clean GFM Markdown table string."""
+    cols = max([len(headers)] + [len(r) for r in rows] + [1])
+    norm_headers = [_escape_md_cell(headers[i] if i < len(headers) else "") for i in range(cols)]
+    lines = [
+        "| " + " | ".join(norm_headers) + " |",
+        "| " + " | ".join("---" for _ in range(cols)) + " |",
+    ]
+    for row in rows:
+        norm_row = [_escape_md_cell(row[i] if i < len(row) else "") for i in range(cols)]
+        lines.append("| " + " | ".join(norm_row) + " |")
+    return "\n".join(lines)
+
+
+def _normalize_cell_value(value):
+    """Convert cell values (numbers, dates, booleans, formulas, strings) into clean strings."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "TRUE" if value else "FALSE"
+    if isinstance(value, float):
+        if value.is_integer():
+            return str(int(value))
+        return f"{value:g}" if abs(value) >= 1e12 else str(value).rstrip("0").rstrip(".") if "." in str(value) else str(value)
+    return str(value).strip()
+
+
+def _infer_unit_hint(text):
+    """Look for a simple unit notation such as ($000), (£m), (%), or USD in a title/text."""
+    if not text:
+        return None
+    m = re.search(r"(\([^)]*(?:£|\$|€|%|000|bn|mn|m|usd|gbp|eur)[^)]*\)|£m|£bn|\$m|\$bn)", str(text), re.IGNORECASE)
+    return m.group(0).strip() if m else None
+
+
+def _build_table_dict(
+    table_index,
+    headers,
+    rows,
+    title=None,
+    sheet_name=None,
+    unit_hint=None,
+    extraction_method="local",
+):
+    """Build a canonical local_tables entry compatible with Stage 10 chunker.chunk_local_table."""
+    clean_headers = [_normalize_cell_value(h) for h in headers]
+    max_cols = max([len(clean_headers)] + [len(r) for r in rows] + [0])
+    if max_cols == 0:
+        return None
+
+    while len(clean_headers) < max_cols:
+        clean_headers.append(f"Column {len(clean_headers) + 1}")
+    for idx, h in enumerate(clean_headers):
+        if not h:
+            clean_headers[idx] = f"Column {idx + 1}"
+
+    clean_rows = []
+    for raw_r in rows:
+        norm_r = [_normalize_cell_value(raw_r[i] if i < len(raw_r) else "") for i in range(max_cols)]
+        if any(cell != "" for cell in norm_r):
+            clean_rows.append(norm_r)
+
+    if not clean_rows and not any(headers):
+        return None
+
+    md_table = _rows_to_markdown_table(clean_headers, clean_rows)
+    resolved_unit = unit_hint or _infer_unit_hint(title) or _infer_unit_hint(" ".join(clean_headers))
+    return {
+        "table_index": int(table_index),
+        "sheet_name": sheet_name,
+        "table_title": title,
+        "unit_hint": resolved_unit,
+        "headers": clean_headers,
+        "rows": clean_rows,
+        "row_count": len(clean_rows),
+        "col_count": max_cols,
+        "raw_markdown": md_table,
+        "markdown": md_table,
+        "extraction_method": extraction_method,
+    }
+
+
+def _build_common_unit_record(
+    document_id,
+    document_filename,
+    document_sha256,
+    file_format,
+    mime_type,
+    unit_index,
+    total_units,
+    unit_metadata,
+    structured_blocks,
+    local_tables,
+    raw_text="",
+    markdown_text="",
+    extraction_method="local",
+    extraction_status="COMPLETE",
+    error=None,
+):
+    """Build a canonical_page_v1-compatible unit record for chunker.chunk_single_page."""
+    unit_num = int(unit_index)
+    md_out = markdown_text or "\n\n".join(b.get("text", "") for b in structured_blocks if b.get("text"))
+    return {
+        "schema_version": "canonical_page_v1",
+        "document_id": document_id,
+        "document_filename": document_filename,
+        "document_sha256": document_sha256,
+        "total_document_pages": int(total_units),
+        "page_id": f"{document_id}_u{unit_num:03d}",
+        "physical_page_number": unit_num,
+        "file_format": file_format,
+        "mime_type": mime_type,
+        "unit_metadata": unit_metadata,
+        "source_selection": {
+            "source_stage": f"multiformat_{file_format}",
+            "source_json_path": None,
+            "source_json_sha256": None,
+            "source_markdown_path": None,
+            "rendered_image_path": None,
+            "rendered_image_sha256": None,
+            "canonical_image_path": None,
+            "canonical_image_sha256": None,
+            "image_dimensions_px": None,
+            "coordinate_system": "document_unit_logical",
+            "file_format": file_format,
+            "mime_type": mime_type,
+            "unit_metadata": unit_metadata,
+        },
+        "orientation": {
+            "pdf_rotation_metadata_deg": 0,
+            "rotation_applied_deg": 0,
+            "is_orientation_corrected": False,
+            "orientation_provenance": None,
+            "coordinate_transformation": None,
+        },
+        "page_profile": {
+            "width_pt": None,
+            "height_pt": None,
+            "orientation": "logical",
+            "has_native_text": bool(raw_text or md_out),
+            "native_char_count": len(raw_text or md_out),
+            "text_block_count": len(structured_blocks),
+            "image_count": 0,
+            "drawing_count": 0,
+            "classifications": [f"format:{file_format}", f"extraction:{extraction_method}"],
+        },
+        "quality_and_uncertainty": {
+            "extraction_status": extraction_status,
+            "visual_reconstruction_status": "NONE",
+            "human_verified": False,
+            "error": error,
+            "questionable_ocr_cells": [],
+            "flagged_financial_values": [],
+            "not_verifiable_rows": [],
+            "visual_diagram_metadata": {},
+            "has_unresolved_uncertainty": extraction_status != "COMPLETE" or bool(error),
+        },
+        "content": {
+            "native_pdf_text": raw_text,
+            "ocr_extracted_markdown": md_out,
+            "markdown_chars": len(md_out),
+            "structured_blocks": structured_blocks,
+            "local_tables": local_tables,
+            "table_policy": (
+                "prefer_local_tables_for_tabular_structure"
+                if local_tables
+                else "no_tables"
+            ),
+        },
+        "gemini_reconstructions": [],
+    }
+
+
+def _failure_extraction_result(
+    document_id,
+    filename,
+    sha256,
+    file_format,
+    mime_type,
+    error_message,
+    error_type="extraction_error",
+):
+    """Return a consistent failure dictionary for unreadable, corrupt, or encrypted attachments."""
+    return {
+        "success": False,
+        "document_id": document_id,
+        "filename": filename,
+        "sha256": sha256,
+        "file_format": file_format,
+        "mime_type": mime_type,
+        "extraction_status": "FAILED",
+        "error_type": error_type,
+        "error": error_message,
+        "warnings": [],
+        "total_units": 0,
+        "unit_records": [],
+    }
+
+
+def extract_docx_document(
+    file_path,
+    original_filename=None,
+    file_sha256=None,
+    mime_type=None,
+    document_id=None,
+):
+    """Extract headings, paragraphs, lists, tables, and headers/footers from a DOCX file."""
+    import zipfile
+    import docx
+    from docx.text.paragraph import Paragraph
+    from docx.table import Table
+
+    path = Path(file_path)
+    filename = original_filename or path.name
+    sha256 = file_sha256 or calculate_sha256(path)
+    doc_id = document_id or sha256[:16]
+    mime = mime_type or MULTI_FORMAT_MIME_TYPES["docx"]
+
+    try:
+        with open(path, "rb") as f:
+            magic = f.read(16)
+    except Exception as exc:
+        return _failure_extraction_result(
+            doc_id, filename, sha256, "docx", mime,
+            f"Could not open DOCX file '{filename}': {exc}",
+            error_type="io_error",
+        )
+
+    if magic.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+        return _failure_extraction_result(
+            doc_id, filename, sha256, "docx", mime,
+            f"DOCX file '{filename}' appears password-protected or encrypted (OLE2 container).",
+            error_type="password_protected",
+        )
+
+    if not zipfile.is_zipfile(path):
+        return _failure_extraction_result(
+            doc_id, filename, sha256, "docx", mime,
+            f"DOCX file '{filename}' is corrupted or not a valid OOXML ZIP archive.",
+            error_type="corrupted",
+        )
+
+    try:
+        document = docx.Document(str(path))
+    except Exception as exc:
+        msg = str(exc)
+        err_type = "password_protected" if "encrypt" in msg.lower() or "password" in msg.lower() else "corrupted"
+        return _failure_extraction_result(
+            doc_id, filename, sha256, "docx", mime,
+            f"Failed to parse DOCX file '{filename}': {exc}",
+            error_type=err_type,
+        )
+
+    blocks = []
+    local_tables = []
+    raw_lines = []
+    md_parts = []
+    block_idx = 0
+    table_idx = 0
+    last_heading_or_caption = None
+
+    def _add_block(block_type, text):
+        nonlocal block_idx
+        cleaned = str(text or "").strip()
+        if not cleaned:
+            return
+        block_idx += 1
+        blocks.append({"block_index": block_idx, "block_type": block_type, "text": cleaned})
+        raw_lines.append(cleaned)
+        md_parts.append(cleaned)
+
+    try:
+        # Walk direct body children in document reading order (paragraphs + tables)
+        for child in document.element.body.iterchildren():
+            tag = child.tag.rsplit("}", 1)[-1]
+            if tag == "p":
+                para = Paragraph(child, document)
+                text = para.text.strip()
+                if not text:
+                    continue
+                style_name = str(getattr(para.style, "name", "") or "")
+                heading_match = re.match(r"Heading\s*(\d+)", style_name, re.IGNORECASE)
+                if heading_match:
+                    level = min(max(int(heading_match.group(1)), 1), 6)
+                    md_heading = f"{'#' * level} {text}"
+                    _add_block("heading", md_heading)
+                    last_heading_or_caption = text
+                elif style_name.lower() == "title":
+                    _add_block("heading", f"# {text}")
+                    last_heading_or_caption = text
+                elif style_name.lower() == "subtitle":
+                    _add_block("heading", f"## {text}")
+                    last_heading_or_caption = text
+                elif "list" in style_name.lower() or para._p.pPr is not None and getattr(para._p.pPr, "numPr", None) is not None:
+                    _add_block("bullet_or_ocr_list", f"- {text}")
+                else:
+                    _add_block("paragraph", text)
+                    if len(text) <= 140 and text.endswith(":"):
+                        last_heading_or_caption = text.rstrip(":")
+            elif tag == "tbl":
+                tbl = Table(child, document)
+                extracted_rows = []
+                for row in tbl.rows:
+                    # Deduplicate merged horizontal cells gracefully if identical adjacent object refs appear
+                    row_vals = []
+                    prev_tc = None
+                    for cell in row.cells:
+                        if cell._tc is prev_tc:
+                            row_vals.append("")
+                        else:
+                            row_vals.append(" ".join(cell.text.split()))
+                        prev_tc = cell._tc
+                    if any(v != "" for v in row_vals):
+                        extracted_rows.append(row_vals)
+                if not extracted_rows:
+                    continue
+                table_idx += 1
+                headers = extracted_rows[0]
+                data_rows = extracted_rows[1:]
+                tbl_dict = _build_table_dict(
+                    table_index=table_idx,
+                    headers=headers,
+                    rows=data_rows,
+                    title=last_heading_or_caption,
+                    sheet_name=None,
+                    extraction_method="python_docx",
+                )
+                if tbl_dict:
+                    local_tables.append(tbl_dict)
+                    raw_lines.append(tbl_dict["markdown"])
+                    md_parts.append(tbl_dict["markdown"])
+
+        # Append unique non-empty header/footer notes if any
+        extra_notes = []
+        seen_hf = set()
+        for sec in document.sections:
+            for hf in (sec.header, sec.footer):
+                for p in hf.paragraphs:
+                    txt = p.text.strip()
+                    if txt and txt not in seen_hf:
+                        seen_hf.add(txt)
+                        extra_notes.append(txt)
+        if extra_notes:
+            _add_block("paragraph", "Document Header/Footer Notes: " + " | ".join(extra_notes))
+    except Exception as exc:
+        return _failure_extraction_result(
+            doc_id, filename, sha256, "docx", mime,
+            f"Error reading contents of DOCX '{filename}': {exc}",
+            error_type="corrupted",
+        )
+
+    warnings = []
+    if not blocks and not local_tables:
+        warnings.append(f"DOCX file '{filename}' contained no extractable text or tables.")
+        ext_status = "PARTIAL"
+    else:
+        ext_status = "COMPLETE"
+
+    unit_meta = {
+        "unit_type": "document",
+        "unit_index": 1,
+        "unit_name": filename,
+        "sheet_name": None,
+        "file_format": "docx",
+        "table_count": len(local_tables),
+        "block_count": len(blocks),
+    }
+    record = _build_common_unit_record(
+        document_id=doc_id,
+        document_filename=filename,
+        document_sha256=sha256,
+        file_format="docx",
+        mime_type=mime,
+        unit_index=1,
+        total_units=1,
+        unit_metadata=unit_meta,
+        structured_blocks=blocks,
+        local_tables=local_tables,
+        raw_text="\n\n".join(raw_lines),
+        markdown_text="\n\n".join(md_parts),
+        extraction_method="python_docx",
+        extraction_status=ext_status,
+        error=warnings[0] if warnings else None,
+    )
+    return {
+        "success": True,
+        "document_id": doc_id,
+        "filename": filename,
+        "sha256": sha256,
+        "file_format": "docx",
+        "mime_type": mime,
+        "extraction_status": ext_status,
+        "error_type": None,
+        "error": None,
+        "warnings": warnings,
+        "total_units": 1,
+        "unit_records": [record],
+    }
+
+
+def _split_xlsx_sheet_into_tables_and_notes(raw_rows, sheet_name):
+    """Split a trimmed 2D worksheet grid into preamble notes and cohesive tables."""
+    # Trim completely blank trailing rows and trailing empty columns
+    non_empty_row_indices = [
+        i for i, row in enumerate(raw_rows) if any(_normalize_cell_value(v) != "" for v in row)
+    ]
+    if not non_empty_row_indices:
+        return [], []
+
+    blocks_by_blank = []
+    current = []
+    for r_idx in range(non_empty_row_indices[0], non_empty_row_indices[-1] + 1):
+        row = raw_rows[r_idx]
+        if any(_normalize_cell_value(v) != "" for v in row):
+            current.append(row)
+        elif current:
+            blocks_by_blank.append(current)
+            current = []
+    if current:
+        blocks_by_blank.append(current)
+
+    preamble_notes = []
+    tables = []
+    table_idx = 0
+    pending_title = None
+
+    for grp in blocks_by_blank:
+        # Trim empty leading/trailing columns inside group
+        norm_grp = [[_normalize_cell_value(c) for c in r] for r in grp]
+        # Remove empty trailing columns per group
+        used_cols = [
+            c_idx for c_idx in range(max(len(r) for r in norm_grp))
+            if any(c_idx < len(r) and r[c_idx] != "" for r in norm_grp)
+        ]
+        if not used_cols:
+            continue
+        min_c, max_c = used_cols[0], used_cols[-1]
+        trimmed = [r[min_c:max_c + 1] if len(r) > min_c else [] for r in norm_grp]
+        trimmed = [r + [""] * ((max_c - min_c + 1) - len(r)) for r in trimmed]
+
+        # Single-row single-populated-cell group before a table acts as section title
+        if len(trimmed) == 1 and sum(1 for c in trimmed[0] if c != "") == 1:
+            note_text = next(c for c in trimmed[0] if c != "")
+            preamble_notes.append(note_text)
+            pending_title = note_text
+            continue
+
+        # Peel off single-cell banner/title rows at the top of a multi-row group
+        while len(trimmed) > 2 and sum(1 for c in trimmed[0] if c != "") == 1 and sum(1 for c in trimmed[1] if c != "") >= 2:
+            banner = next(c for c in trimmed[0] if c != "")
+            preamble_notes.append(banner)
+            pending_title = f"{pending_title} - {banner}" if pending_title else banner
+            trimmed = trimmed[1:]
+
+        headers = trimmed[0]
+        data_rows = trimmed[1:]
+        if not data_rows and sum(1 for c in headers if c != "") <= 2:
+            preamble_notes.append(" | ".join(c for c in headers if c != ""))
+            continue
+
+        table_idx += 1
+        title = pending_title or f"Worksheet {sheet_name}" + (f" (Table {table_idx})" if table_idx > 1 else "")
+        tbl = _build_table_dict(
+            table_index=table_idx,
+            headers=headers,
+            rows=data_rows,
+            title=title,
+            sheet_name=sheet_name,
+            unit_hint=_infer_unit_hint(pending_title),
+            extraction_method="openpyxl",
+        )
+        if tbl:
+            tables.append(tbl)
+        pending_title = None
+
+    return preamble_notes, tables
+
+
+def extract_xlsx_document(
+    file_path,
+    original_filename=None,
+    file_sha256=None,
+    mime_type=None,
+    document_id=None,
+    max_rows_per_sheet=5000,
+    max_cols_per_sheet=100,
+):
+    """Extract worksheets, headers, rows, and metadata from an XLSX workbook safely."""
+    import zipfile
+    import openpyxl
+
+    path = Path(file_path)
+    filename = original_filename or path.name
+    sha256 = file_sha256 or calculate_sha256(path)
+    doc_id = document_id or sha256[:16]
+    mime = mime_type or MULTI_FORMAT_MIME_TYPES["xlsx"]
+
+    try:
+        with open(path, "rb") as f:
+            magic = f.read(16)
+    except Exception as exc:
+        return _failure_extraction_result(
+            doc_id, filename, sha256, "xlsx", mime,
+            f"Could not open XLSX file '{filename}': {exc}",
+            error_type="io_error",
+        )
+
+    if magic.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+        return _failure_extraction_result(
+            doc_id, filename, sha256, "xlsx", mime,
+            f"XLSX file '{filename}' appears password-protected or encrypted (OLE2 container).",
+            error_type="password_protected",
+        )
+
+    if not zipfile.is_zipfile(path):
+        return _failure_extraction_result(
+            doc_id, filename, sha256, "xlsx", mime,
+            f"XLSX file '{filename}' is corrupted or not a valid OOXML ZIP archive.",
+            error_type="corrupted",
+        )
+
+    wb_values = None
+    wb_formulas = None
+    try:
+        wb_values = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
+        wb_formulas = openpyxl.load_workbook(str(path), read_only=True, data_only=False)
+        sheet_names = list(wb_values.sheetnames)
+    except Exception as exc:
+        for wb in (wb_values, wb_formulas):
+            if wb is not None:
+                try:
+                    wb.close()
+                except Exception:
+                    pass
+        msg = str(exc)
+        err_type = "password_protected" if "encrypt" in msg.lower() or "password" in msg.lower() else "corrupted"
+        return _failure_extraction_result(
+            doc_id, filename, sha256, "xlsx", mime,
+            f"Failed to parse XLSX workbook '{filename}': {exc}",
+            error_type=err_type,
+        )
+
+    warnings = []
+    sheet_payloads = []
+    try:
+        for s_name in sheet_names:
+            ws_val = wb_values[s_name]
+            ws_frm = wb_formulas[s_name]
+            raw_rows = []
+            truncated_rows = False
+            for r_i, (vals_row, frm_row) in enumerate(
+                zip(
+                    ws_val.iter_rows(values_only=True),
+                    ws_frm.iter_rows(values_only=True),
+                ),
+                start=1,
+            ):
+                if r_i > max_rows_per_sheet:
+                    truncated_rows = True
+                    break
+                merged_row = []
+                for c_i, (v_cell, f_cell) in enumerate(zip(vals_row, frm_row), start=1):
+                    if c_i > max_cols_per_sheet:
+                        break
+                    if v_cell is not None:
+                        merged_row.append(v_cell)
+                    elif isinstance(f_cell, str) and f_cell.startswith("="):
+                        merged_row.append(f_cell)
+                    else:
+                        merged_row.append(None)
+                raw_rows.append(merged_row)
+
+            if truncated_rows:
+                warnings.append(
+                    f"Worksheet '{s_name}' truncated to first {max_rows_per_sheet} rows."
+                )
+
+            notes, tables = _split_xlsx_sheet_into_tables_and_notes(raw_rows, s_name)
+            if not notes and not tables:
+                warnings.append(f"Worksheet '{s_name}' is empty and was skipped.")
+                continue
+            sheet_payloads.append((s_name, notes, tables))
+    except Exception as exc:
+        return _failure_extraction_result(
+            doc_id, filename, sha256, "xlsx", mime,
+            f"Error reading worksheets of '{filename}': {exc}",
+            error_type="corrupted",
+        )
+    finally:
+        for wb in (wb_values, wb_formulas):
+            if wb is not None:
+                try:
+                    wb.close()
+                except Exception:
+                    pass
+
+    if not sheet_payloads:
+        return _failure_extraction_result(
+            doc_id, filename, sha256, "xlsx", mime,
+            f"XLSX workbook '{filename}' contains no non-empty worksheets.",
+            error_type="empty_content",
+        )
+
+    total_units = len(sheet_payloads)
+    unit_records = []
+    for idx, (s_name, notes, tables) in enumerate(sheet_payloads, start=1):
+        blocks = [{"block_index": 1, "block_type": "heading", "text": f"# Sheet: {s_name}"}]
+        b_idx = 1
+        for note in notes:
+            b_idx += 1
+            blocks.append({"block_index": b_idx, "block_type": "paragraph", "text": note})
+        md_parts = [b["text"] for b in blocks] + [t["markdown"] for t in tables]
+        raw_text = "\n\n".join(md_parts)
+        unit_meta = {
+            "unit_type": "sheet",
+            "unit_index": idx,
+            "unit_name": s_name,
+            "sheet_name": s_name,
+            "file_format": "xlsx",
+            "table_count": len(tables),
+            "row_count": sum(t["row_count"] for t in tables),
+        }
+        unit_records.append(
+            _build_common_unit_record(
+                document_id=doc_id,
+                document_filename=filename,
+                document_sha256=sha256,
+                file_format="xlsx",
+                mime_type=mime,
+                unit_index=idx,
+                total_units=total_units,
+                unit_metadata=unit_meta,
+                structured_blocks=blocks,
+                local_tables=tables,
+                raw_text=raw_text,
+                markdown_text=raw_text,
+                extraction_method="openpyxl",
+                extraction_status="PARTIAL" if warnings else "COMPLETE",
+                error=None,
+            )
+        )
+
+    return {
+        "success": True,
+        "document_id": doc_id,
+        "filename": filename,
+        "sha256": sha256,
+        "file_format": "xlsx",
+        "mime_type": mime,
+        "extraction_status": "PARTIAL" if any("truncated" in w.lower() for w in warnings) else "COMPLETE",
+        "error_type": None,
+        "error": None,
+        "warnings": warnings,
+        "total_units": total_units,
+        "unit_records": unit_records,
+    }
+
+
+def extract_csv_document(
+    file_path,
+    original_filename=None,
+    file_sha256=None,
+    mime_type=None,
+    document_id=None,
+):
+    """Extract delimited tabular content from a CSV file with delimiter and encoding detection."""
+    import csv
+    import io
+
+    path = Path(file_path)
+    filename = original_filename or path.name
+    sha256 = file_sha256 or calculate_sha256(path)
+    doc_id = document_id or sha256[:16]
+    mime = mime_type or MULTI_FORMAT_MIME_TYPES["csv"]
+
+    try:
+        raw_bytes = path.read_bytes()
+    except Exception as exc:
+        return _failure_extraction_result(
+            doc_id, filename, sha256, "csv", mime,
+            f"Could not read CSV file '{filename}': {exc}",
+            error_type="io_error",
+        )
+
+    text, encoding = _decode_text_bytes(raw_bytes)
+    if not text.strip():
+        return _failure_extraction_result(
+            doc_id, filename, sha256, "csv", mime,
+            f"CSV file '{filename}' is empty.",
+            error_type="empty_content",
+        )
+
+    sample = "\n".join(text.splitlines()[:25])
+    delimiter = ","
+    try:
+        dialect = csv.Sniffer().sniff(sample, delimiters=",;\t|")
+        delimiter = dialect.delimiter
+    except csv.Error:
+        # Fallback: pick candidate delimiter with highest consistent count across first 10 lines
+        lines = [ln for ln in text.splitlines()[:10] if ln.strip()]
+        best_delim, best_score = ",", 0
+        for cand in (",", ";", "\t", "|"):
+            counts = [ln.count(cand) for ln in lines]
+            if counts and min(counts) > 0 and sum(counts) > best_score:
+                best_score = sum(counts)
+                best_delim = cand
+        delimiter = best_delim
+
+    try:
+        rows = [
+            [cell.strip() for cell in row]
+            for row in csv.reader(io.StringIO(text), delimiter=delimiter)
+            if any(str(cell).strip() for cell in row)
+        ]
+    except Exception as exc:
+        return _failure_extraction_result(
+            doc_id, filename, sha256, "csv", mime,
+            f"Failed to parse CSV file '{filename}': {exc}",
+            error_type="corrupted",
+        )
+
+    if not rows:
+        return _failure_extraction_result(
+            doc_id, filename, sha256, "csv", mime,
+            f"CSV file '{filename}' contains no non-empty rows.",
+            error_type="empty_content",
+        )
+
+    headers = rows[0]
+    data_rows = rows[1:]
+    tbl = _build_table_dict(
+        table_index=1,
+        headers=headers,
+        rows=data_rows,
+        title=Path(filename).stem,
+        sheet_name=None,
+        extraction_method="python_csv",
+    )
+    if not tbl:
+        return _failure_extraction_result(
+            doc_id, filename, sha256, "csv", mime,
+            f"CSV file '{filename}' yielded no valid tabular structure.",
+            error_type="corrupted",
+        )
+
+    summary_text = (
+        f"# {filename}\n\n"
+        f"CSV dataset with {tbl['row_count']} data rows and {tbl['col_count']} columns "
+        f"(columns: {', '.join(tbl['headers'])}; encoding: {encoding})."
+    )
+    blocks = [
+        {"block_index": 1, "block_type": "heading", "text": f"# {filename}"},
+        {
+            "block_index": 2,
+            "block_type": "paragraph",
+            "text": (
+                f"CSV dataset with {tbl['row_count']} data rows and {tbl['col_count']} columns "
+                f"(columns: {', '.join(tbl['headers'])}; delimiter: {repr(delimiter)}; encoding: {encoding})."
+            ),
+        },
+    ]
+    unit_meta = {
+        "unit_type": "table",
+        "unit_index": 1,
+        "unit_name": filename,
+        "sheet_name": None,
+        "file_format": "csv",
+        "encoding": encoding,
+        "delimiter": delimiter,
+        "row_count": tbl["row_count"],
+        "col_count": tbl["col_count"],
+    }
+    record = _build_common_unit_record(
+        document_id=doc_id,
+        document_filename=filename,
+        document_sha256=sha256,
+        file_format="csv",
+        mime_type=mime,
+        unit_index=1,
+        total_units=1,
+        unit_metadata=unit_meta,
+        structured_blocks=blocks,
+        local_tables=[tbl],
+        raw_text=summary_text + "\n\n" + tbl["markdown"],
+        markdown_text=summary_text + "\n\n" + tbl["markdown"],
+        extraction_method="python_csv",
+        extraction_status="COMPLETE",
+    )
+    return {
+        "success": True,
+        "document_id": doc_id,
+        "filename": filename,
+        "sha256": sha256,
+        "file_format": "csv",
+        "mime_type": mime,
+        "extraction_status": "COMPLETE",
+        "error_type": None,
+        "error": None,
+        "warnings": [],
+        "total_units": 1,
+        "unit_records": [record],
+    }
+
+
+def extract_txt_or_md_document(
+    file_path,
+    file_format="txt",
+    original_filename=None,
+    file_sha256=None,
+    mime_type=None,
+    document_id=None,
+):
+    """Extract structured blocks and any Markdown tables from a TXT or MD file."""
+    path = Path(file_path)
+    filename = original_filename or path.name
+    sha256 = file_sha256 or calculate_sha256(path)
+    doc_id = document_id or sha256[:16]
+    fmt = "md" if str(file_format).lower() == "md" else "txt"
+    mime = mime_type or MULTI_FORMAT_MIME_TYPES[fmt]
+
+    try:
+        raw_bytes = path.read_bytes()
+    except Exception as exc:
+        return _failure_extraction_result(
+            doc_id, filename, sha256, fmt, mime,
+            f"Could not read {fmt.upper()} file '{filename}': {exc}",
+            error_type="io_error",
+        )
+
+    text, encoding = _decode_text_bytes(raw_bytes)
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized:
+        return _failure_extraction_result(
+            doc_id, filename, sha256, fmt, mime,
+            f"{fmt.upper()} file '{filename}' is empty.",
+            error_type="empty_content",
+        )
+
+    blocks = []
+    local_tables = []
+
+    if fmt == "md":
+        # Parse lines respecting fenced code blocks so blank lines inside ```...``` stay intact
+        lines = normalized.splitlines()
+        raw_segments = []
+        buf = []
+        in_fence = False
+        for ln in lines:
+            stripped = ln.strip()
+            if stripped.startswith("```"):
+                in_fence = not in_fence
+                buf.append(ln)
+                continue
+            if not in_fence and stripped == "":
+                if buf:
+                    raw_segments.append("\n".join(buf).strip())
+                    buf = []
+            elif not in_fence and stripped.startswith("#"):
+                if buf:
+                    raw_segments.append("\n".join(buf).strip())
+                    buf = []
+                raw_segments.append(stripped)
+            else:
+                buf.append(ln)
+        if buf:
+            raw_segments.append("\n".join(buf).strip())
+
+        b_idx = 0
+        t_idx = 0
+        last_heading = Path(filename).stem
+        for seg in raw_segments:
+            if not seg:
+                continue
+            if seg.startswith("#"):
+                b_idx += 1
+                blocks.append({"block_index": b_idx, "block_type": "heading", "text": seg})
+                last_heading = seg.lstrip("#").strip() or last_heading
+            elif seg.startswith("|") and "\n|" in seg:
+                # Parse GFM pipe table into structured local_table
+                tbl_lines = [l.strip() for l in seg.splitlines() if l.strip().startswith("|")]
+                parsed_rows = []
+                for idx_l, tl in enumerate(tbl_lines):
+                    cells = [c.strip() for c in tl.strip("|").split("|")]
+                    if idx_l == 1 and all(re.match(r"^:?-{2,}:?$", c or "") for c in cells):
+                        continue
+                    parsed_rows.append(cells)
+                if len(parsed_rows) >= 2:
+                    t_idx += 1
+                    tbl = _build_table_dict(
+                        table_index=t_idx,
+                        headers=parsed_rows[0],
+                        rows=parsed_rows[1:],
+                        title=last_heading,
+                        extraction_method="markdown_table",
+                    )
+                    if tbl:
+                        local_tables.append(tbl)
+                        continue
+                b_idx += 1
+                blocks.append({"block_index": b_idx, "block_type": "paragraph", "text": seg})
+            elif seg.startswith("- ") or seg.startswith("* "):
+                b_idx += 1
+                blocks.append({"block_index": b_idx, "block_type": "bullet_or_ocr_list", "text": seg})
+            else:
+                b_idx += 1
+                blocks.append({"block_index": b_idx, "block_type": "paragraph", "text": seg})
+    else:
+        # Plain TXT: keep top heading or split on blank lines
+        raw_paras = [p.strip() for p in re.split(r"\n\s*\n", normalized) if p.strip()]
+        blocks.append({"block_index": 1, "block_type": "heading", "text": f"# {filename}"})
+        b_idx = 1
+        for para in raw_paras:
+            b_idx += 1
+            first_line = para.splitlines()[0].strip() if para else ""
+            if len(para.splitlines()) == 1 and len(first_line) <= 90 and (first_line.isupper() or first_line.endswith(":")):
+                blocks.append({"block_index": b_idx, "block_type": "heading", "text": f"## {first_line.rstrip(':')}"})
+            else:
+                blocks.append({"block_index": b_idx, "block_type": "paragraph", "text": para})
+
+    md_parts = [b["text"] for b in blocks] + [t["markdown"] for t in local_tables]
+    md_out = "\n\n".join(md_parts)
+    unit_meta = {
+        "unit_type": "document",
+        "unit_index": 1,
+        "unit_name": filename,
+        "sheet_name": None,
+        "file_format": fmt,
+        "encoding": encoding,
+        "table_count": len(local_tables),
+        "block_count": len(blocks),
+    }
+    record = _build_common_unit_record(
+        document_id=doc_id,
+        document_filename=filename,
+        document_sha256=sha256,
+        file_format=fmt,
+        mime_type=mime,
+        unit_index=1,
+        total_units=1,
+        unit_metadata=unit_meta,
+        structured_blocks=blocks,
+        local_tables=local_tables,
+        raw_text=normalized,
+        markdown_text=md_out,
+        extraction_method=f"plain_{fmt}",
+        extraction_status="COMPLETE",
+    )
+    return {
+        "success": True,
+        "document_id": doc_id,
+        "filename": filename,
+        "sha256": sha256,
+        "file_format": fmt,
+        "mime_type": mime,
+        "extraction_status": "COMPLETE",
+        "error_type": None,
+        "error": None,
+        "warnings": [],
+        "total_units": 1,
+        "unit_records": [record],
+    }
+
+
+def extract_document_units(
+    file_path,
+    file_format,
+    original_filename=None,
+    file_sha256=None,
+    mime_type=None,
+    document_id=None,
+):
+    """Unified multi-format extractor dispatcher for DOCX, XLSX, CSV, TXT, and MD."""
+    fmt = str(file_format or "").strip().lower().lstrip(".")
+    if fmt == "docx":
+        return extract_docx_document(
+            file_path,
+            original_filename=original_filename,
+            file_sha256=file_sha256,
+            mime_type=mime_type,
+            document_id=document_id,
+        )
+    if fmt == "xlsx":
+        return extract_xlsx_document(
+            file_path,
+            original_filename=original_filename,
+            file_sha256=file_sha256,
+            mime_type=mime_type,
+            document_id=document_id,
+        )
+    if fmt == "csv":
+        return extract_csv_document(
+            file_path,
+            original_filename=original_filename,
+            file_sha256=file_sha256,
+            mime_type=mime_type,
+            document_id=document_id,
+        )
+    if fmt in ("txt", "md"):
+        return extract_txt_or_md_document(
+            file_path,
+            file_format=fmt,
+            original_filename=original_filename,
+            file_sha256=file_sha256,
+            mime_type=mime_type,
+            document_id=document_id,
+        )
+    sha256 = file_sha256 or calculate_sha256(file_path)
+    doc_id = document_id or sha256[:16]
+    return _failure_extraction_result(
+        doc_id,
+        original_filename or Path(file_path).name,
+        sha256,
+        fmt,
+        mime_type or "application/octet-stream",
+        f"Unsupported non-PDF document format '{file_format}' in extract_document_units.",
+        error_type="unsupported_format",
+    )
 
 
 if __name__ == "__main__":

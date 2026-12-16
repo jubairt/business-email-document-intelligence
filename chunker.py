@@ -188,6 +188,15 @@ def _base_provenance(page_record, extra_vision_records=None):
         "canonical_image_sha256": sel.get("canonical_image_sha256"),
         "coordinate_system": sel.get("coordinate_system"),
     }
+    file_fmt = sel.get("file_format") or page_record.get("file_format")
+    mime_type = sel.get("mime_type") or page_record.get("mime_type")
+    unit_meta = sel.get("unit_metadata") or page_record.get("unit_metadata")
+    if file_fmt:
+        refs["file_format"] = file_fmt
+    if mime_type:
+        refs["mime_type"] = mime_type
+    if unit_meta:
+        refs["unit_metadata"] = unit_meta
     ext_prov = {
         "source_stage": sel.get("source_stage"),
         "extracted_at": prov.get("extracted_at"),
@@ -338,9 +347,20 @@ def _extract_table_context(page_record, table_index):
     return title or last_heading, footnotes[:4]
 
 
-def _format_table_chunk_text(title, headers, rows, units, footnotes, part_idx, total_parts):
+def _format_table_chunk_text(
+    title,
+    headers,
+    rows,
+    units,
+    footnotes,
+    part_idx,
+    total_parts,
+    sheet_name=None,
+):
     """Format a structured header-aware table chunk preserving column-to-value bindings."""
     lines = []
+    if sheet_name:
+        lines.append(f"Worksheet: {sheet_name}")
     if title:
         lines.append(f"Table Title: {title}")
     if total_parts > 1:
@@ -378,10 +398,14 @@ def chunk_local_table(
     rows = table_data.get("rows") or []
 
     inferred_title, footnotes = _extract_table_context(page_record, table_pos_index)
-    title = inferred_title or section_title
+    sheet_name = table_data.get("sheet_name") or (
+        (page_record.get("unit_metadata") or {}).get("sheet_name")
+    )
+    table_explicit_title = table_data.get("table_title") or table_data.get("title")
+    title = table_explicit_title or inferred_title or section_title
 
     # Detect printed unit token from table_data, first header, or table title without domain-specific rules
-    units = table_data.get("units") or None
+    units = table_data.get("units") or table_data.get("unit_hint") or None
     if not units and headers and re.search(r"\b(?:in\s+[£$€¥]|£|%|fte|bn|m\b|000)", headers[0], re.IGNORECASE):
         units = headers[0]
     if not units:
@@ -424,8 +448,29 @@ def chunk_local_table(
     chunks = []
     total_parts = len(row_groups)
     for idx, rg in enumerate(row_groups, 1):
-        txt = _format_table_chunk_text(title, headers, rg, units, footnotes, idx, total_parts)
+        txt = _format_table_chunk_text(
+            title,
+            headers,
+            rg,
+            units,
+            footnotes,
+            idx,
+            total_parts,
+            sheet_name=sheet_name,
+        )
         cid = "chk_" + make_deterministic_id(CHUNKING_VERSION, doc_id, pg, "table", parent_id, idx)
+        rel_dict = {
+            "table_index": tbl_idx,
+            "headers_repeated": headers,
+            "part_index": idx,
+            "total_parts": total_parts,
+            "row_count_in_chunk": len(rg),
+            "total_rows_in_table": len(rows),
+            "units": units,
+            "footnotes": footnotes,
+        }
+        if sheet_name:
+            rel_dict["sheet_name"] = sheet_name
         chunks.append({
             "chunk_id": cid,
             "parent_id": parent_id,
@@ -434,22 +479,13 @@ def chunk_local_table(
             "chunk_type": ctype,
             "content": txt,
             "wordpiece_count": count_wordpieces(txt),
-            "section_title": title or section_title,
+            "section_title": title or section_title or (f"Sheet: {sheet_name}" if sheet_name else None),
             "section_path": list(section_path),
             "page_numbers": [pg],
             "source_element_ids": [src_elem_id],
             "source_references": source_refs,
             "bounding_boxes": bboxes,
-            "relationships": {
-                "table_index": tbl_idx,
-                "headers_repeated": headers,
-                "part_index": idx,
-                "total_parts": total_parts,
-                "row_count_in_chunk": len(rg),
-                "total_rows_in_table": len(rows),
-                "units": units,
-                "footnotes": footnotes,
-            },
+            "relationships": rel_dict,
             "quality_status": quality,
             "extraction_provenance": ext_prov,
             "chunking_version": CHUNKING_VERSION,

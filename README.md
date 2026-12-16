@@ -1,8 +1,8 @@
 # Business Email & Document Intelligence System
 
-An end-to-end Python Retrieval-Augmented Generation (RAG) application that ingests `.eml` business emails and `.pdf` attachments, scans attachments with Windows Defender, extracts text/tables/visuals locally and via Gemini Vision, stores structured chunks in PostgreSQL, indexes embeddings in FAISS, and delivers cited, deterministically verified answers in Streamlit and FastAPI.
+An end-to-end Python Retrieval-Augmented Generation (RAG) application that ingests `.eml` business emails and multi-format attachments (**PDF, DOCX, XLSX, CSV, TXT, MD**), validates file signatures and scans attachments fail-closed with Windows Defender, extracts structured text/tables/visuals, stores chunks in PostgreSQL 16, indexes embeddings in FAISS CPU, and delivers cited, deterministically verified answers in Streamlit and FastAPI.
 
-> For a deep dive into internal data flows and interview prep, see [PROJECT_ARCHITECTURE_GUIDE.md](PROJECT_ARCHITECTURE_GUIDE.md).
+> **Architecture & Roadmap Docs:** See [architecture/ARCHITECTURE_DECISIONS.md](architecture/ARCHITECTURE_DECISIONS.md), [architecture/architecture_qa.md](architecture/architecture_qa.md), and [PHASE2_IMPLEMENTATION_ROADMAP.md](PHASE2_IMPLEMENTATION_ROADMAP.md).
 
 ---
 
@@ -22,10 +22,12 @@ Standard "text-split + vector-only RAG" systems drop table headers, miss exact i
 
 ## 3. Key Features
 
-- **Fail-Closed Email & Attachment Intake:** Parses MIME `.eml` headers, bodies (including HTML fallback and quoted reply history), and `.pdf` attachments (`%PDF` header validation + SHA-256 deduplication).
-- **Mandatory Malware Scanning:** Scans extracted PDFs using Windows Defender CLI (`MpCmdRun.exe -ScanType 3 -DisableRemediation`) before any PDF parser opens them.
-- **Hybrid PDF Extraction Pipeline:** Combines PyMuPDF (validation, 200 DPI PNG rendering, page profiling, native text/tables) with Docling + RapidOCR (ONNX Runtime CPU), OpenCV/RapidOCR 4-way orientation verification, region quality gating, and targeted Gemini 2.5 Flash visual sidecars.
-- **Content-Aware Chunking (`stage10_v1`):** Routes page elements into `text` (`<= 180` WordPieces), `table` (repeating titles, units, headers, and footnotes on 8-row groups), `visual` (charts, diagrams, infographics), and `unknown` chunks with deterministic `chk_...` IDs.
+- **Fail-Closed Multi-Format Intake & Validation (`email_processor.py`):** Parses MIME `.eml` headers, plain/HTML bodies (without duplicating named inline attachments), and attachments in **7 formats (`EML`, `PDF`, `DOCX`, `XLSX`, `CSV`, `TXT`, `MD`)** with `filetype` magic-byte signature verification, OOXML VBA macro blocking, `50 MB` per-attachment size cap, SHA-256 deduplication, and explicit `unsupported_attachments` reporting.
+- **Mandatory Malware Scanning (`security.py`):** Scans every extracted attachment using Windows Defender CLI (`MpCmdRun.exe -ScanType 3 -DisableRemediation`) before any document parser opens it (`CLEAN`-only gate).
+- **Multi-Format & Hybrid PDF Extraction (`document_processor.py`, `main.py`):**
+  - **PDF:** Combines PyMuPDF (validation, 200 DPI PNG rendering, page profiling, native text/tables) with Docling + RapidOCR (ONNX Runtime CPU) for scanned pages (`< 30` native chars), plus offline 4-way orientation verification (`orientation_pilot.py`), region quality gating (`region_assessor.py`), and Gemini 2.5 Flash visual reconstruction (`gemini_vision.py`) used on `Financial.pdf`.
+  - **DOCX, XLSX, CSV, TXT, MD:** Converts every format into a shared `canonical_page_v1` structure preserving Word reading order/tables, Excel multi-sheet names (`unit_type="sheet"`), CSV encodings/delimiters, and Markdown code fences/pipe tables.
+- **Content-Aware Chunking (`stage10_v1`):** Routes elements into `text` (`<= 180` WordPieces via structure-aware recursive splitting), `table` (repeating titles, worksheet names, units, headers, and footnotes on 8-row groups), `visual` (charts, diagrams, infographics), and `unknown` chunks with deterministic `chk_...` IDs.
 - **Dual-Store Architecture (PostgreSQL + FAISS):** Uses PostgreSQL 16 as the permanent source of truth (including GIN full-text search) and FAISS `IndexIDMap2(IndexFlatIP)` over CPU `all-MiniLM-L6-v2` embeddings with `<= 240`-WordPiece overlapping windows and incremental add/modify/delete sync.
 - **Metadata-Aware Hybrid Retrieval:** Combines Gemini query expansion (max 3 variants), FAISS semantic search (`10` original + `5` expanded candidates), PostgreSQL FTS (`10` original + `5` expanded candidates with anchor + up to 25 phrase bigrams), Reciprocal Rank Fusion (`k=60`), regex metadata filtering/last-page lookup, and parent-child context expansion.
 - **Deterministic Answer & Citation Validation:** Delegates arithmetic to Python `decimal.Decimal`, verifies numbers and label-value bindings against cited chunks, checks cross-source conflicts and table-alignment ambiguities, and assigns one of five confidence statuses: `SUPPORTED`, `PARTIALLY_SUPPORTED`, `CONFLICTED`, `NOT_SUPPORTED`, or `INSUFFICIENT_EVIDENCE`.
@@ -34,9 +36,9 @@ Standard "text-split + vector-only RAG" systems drop table headers, miss exact i
 
 ```mermaid
 flowchart TD
-    EML["1. Upload .eml in Streamlit (app.py)"] --> PARSE["2. Parse headers, body & .pdf attachments (email_processor.py)"]
+    EML["1. Upload .eml in Streamlit (app.py)"] --> PARSE["2. Parse headers, body & 6 attachment formats (email_processor.py)"]
     PARSE --> SCAN["3. Malware scan attachments (security.py -> MpCmdRun.exe)"]
-    SCAN -- "CLEAN" --> EXT["4. PDF profile & extract (main.py + document_processor.py)"]
+    SCAN -- "CLEAN" --> EXT["4. Format-aware extraction into canonical units (main.py + document_processor.py)"]
     EXT --> CHK["5. Content-aware chunking (chunker.py)"]
     PARSE --> ECHK["5b. Email body & header chunks (main.py)"]
     CHK & ECHK --> PG["6. Transactional store + GIN FTS (database.py -> PostgreSQL 16)"]
@@ -58,7 +60,7 @@ flowchart TD
 |---|---|
 | **Language & Runtime** | Python 3.10 (CPU-only, system Python) |
 | **Email & Security** | Python `email` (`policy.default`), `hashlib` (SHA-256), Windows Defender CLI (`MpCmdRun.exe`) |
-| **PDF, Layout, OCR & CV** | `pymupdf`, `docling`, `rapidocr`, `onnxruntime`, `opencv-python`, `numpy`, `pillow` |
+| **PDF, Office, Layout, OCR & CV** | `pymupdf`, `docling`, `rapidocr`, `onnxruntime`, `opencv-python`, `numpy`, `pillow`, `python-docx`, `openpyxl`, `filetype` |
 | **Database & Keyword Search** | PostgreSQL 16 (`psycopg2-binary`), JSONB, `INTEGER[]`, GIN full-text search (`to_tsvector`) |
 | **Embeddings & Vector Search** | `sentence-transformers==5.4.1` (`all-MiniLM-L6-v2`, 384-D), `transformers`, `tokenizers`, `faiss-cpu==1.16.1` |
 | **LLM & Visual Understanding** | `google-genai` (`gemini-2.5-flash`) |
@@ -72,9 +74,9 @@ document-intelligence-system/
 ├── app.py                   # Streamlit UI (email upload, stage tracking, Q&A with fixed top_k=5, optional debug panel)
 ├── main.py                  # End-to-end orchestrator (process_email_file, ask_question) & FastAPI app (/health, /ask)
 ├── config.py                # Safe .env loading, path resolution & credential redaction
-├── email_processor.py       # .eml MIME parser, body extractor & SHA-256 PDF attachment extractor
+├── email_processor.py       # .eml MIME parser, body extractor & multi-format signature/macro/size validator
 ├── security.py              # Fail-closed Windows Defender (MpCmdRun.exe) scanner integration
-├── document_processor.py    # PDF validation, 200 DPI PNG rendering, profiling, Docling+RapidOCR & Stage 9 consolidation
+├── document_processor.py    # PDF render/profile/Docling+RapidOCR/Stage 9 + DOCX/XLSX/CSV/TXT/MD extractors
 ├── orientation_pilot.py     # 4-way (0/90/180/270 deg) OpenCV + RapidOCR polarity orientation detection
 ├── region_assessor.py       # Layout region grouping & 7-dimension quality gate (ACCEPT/GEMINI_REQUIRED/HUMAN_REVIEW)
 ├── gemini_vision.py         # Multi-key Gemini Vision extractor with 503 retry & stop-on-429 policy
@@ -209,17 +211,10 @@ python database.py --validate
 python search.py --validate
 ```
 
-## 15. Current Limitations
+## 15. Known Limitations & Planned Phase 2 Improvements
 
-- **Supported Formats:** End-to-end ingestion currently supports **`.eml` email intake and `.pdf` attachments inside `.eml` files**. Other attachment types (`.docx`, `.xlsx`, `.pptx`, `.csv`, `.txt`, standalone images, `.msg`, nested `.eml`, `.zip`) are **not yet supported** and are skipped during `extract_pdf_attachments()`.
-- **Live Upload Orientation & Gemini Vision:** `main.py` runs PyMuPDF + Docling/RapidOCR automatically on newly uploaded `.pdf` attachments, whereas 4-way `orientation_pilot.py`, `region_assessor.py`, and `gemini_vision.py` were implemented and validated as offline batch recovery tools rather than automatic live-upload steps.
-- **Windows Dependency:** `security.py` relies on Windows Defender (`MpCmdRun.exe`) and is designed for Windows hosts.
-- **Standalone File Uploads:** `app.py` restricts browser uploads to `.eml` files (`type=["eml"]`).
-- **Attachment Size Guard:** `email_processor.py` does not yet enforce a configurable maximum byte limit before decoding an attachment payload.
-
-## 16. Future Improvements
-
-- Surface skipped non-PDF attachments with explicit UI/metadata warnings instead of silently ignoring them.
-- Add format-aware processors (`.docx`, `.xlsx`, `.csv`, `.pptx`, `.txt`, image OCR) normalizing into a common internal representation (`unit_type` = `page` / `sheet` / `slide` / `image`) while reusing Stage 10 chunking, PostgreSQL, and FAISS.
-- Integrate `orientation_pilot.verify_page_orientation_independently()` and selective `region_assessor` -> `gemini_vision` routing directly into live uploads.
-- Add configurable attachment byte-size caps, magic-byte validation (`filetype`), and cross-platform malware scanner fallback (e.g., ClamAV) for non-Windows deployments.
+- **Live Uploaded PDFs vs Batch Pipeline:** Live `.eml` PDF uploads in `main.py` run PyMuPDF (native digital pages) or Docling + RapidOCR (scanned `< 30`-char pages), but do **not** yet trigger automatic 4-way `orientation_pilot.py` rotation correction, `region_assessor.py` gating, or `gemini_vision.py` chart reconstruction (planned for Phase 2 M1).
+- **Unsupported Formats:** Images (`.png`, `.jpg`), archives (`.zip`), legacy binary Office files (`.xls`, `.doc`), `.pptx`, `.msg`, macro-enabled Office files (`.docm`, `.xlsm`), and executables are blocked/skipped and explicitly reported in `unsupported_attachments`.
+- **Retrieval & Verification Scope:** PostgreSQL FTS uses `'english'` stemming only (no unstemmed `'simple'` FTS index for SKUs/codes yet), cross-encoder reranking is not implemented yet, `calculate_with_decimal()` supports `sum`, `difference`, and `percentage_change` (not ratios/averages), and un-cached Excel formulas appear as formula text.
+- **Windows Host Dependency:** `security.py` requires Windows Defender CLI (`MpCmdRun.exe`) on Windows hosts.
+- **Roadmap:** See [PHASE2_IMPLEMENTATION_ROADMAP.md](PHASE2_IMPLEMENTATION_ROADMAP.md) for the planned Phase 2 milestones (M1–M4).

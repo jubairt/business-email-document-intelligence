@@ -1374,14 +1374,30 @@ def _extract_sender_string(rec):
 
 
 def _extract_doc_type_norm(rec):
-    """Return normalized document type ('pdf', 'eml', or original value) from stored metadata."""
+    """Return normalized document type ('pdf', 'eml', 'docx', 'xlsx', 'csv', 'txt', 'md', or raw) from stored metadata."""
     srefs = rec.get("source_references") or rec.get("sample_source_refs") or {}
     dmeta = rec.get("document_metadata") or {}
-    raw = str(rec.get("document_type") or srefs.get("document_type") or "").strip().lower()
+    raw = str(
+        rec.get("document_type")
+        or srefs.get("file_format")
+        or srefs.get("document_type")
+        or ""
+    ).strip().lower().lstrip(".")
     if raw in ("eml", "email") or srefs.get("email_subject") or srefs.get("message_id") or dmeta.get("message_id"):
         return "eml"
-    if raw == "pdf" or str(rec.get("original_filename") or "").lower().endswith(".pdf"):
-        return "pdf"
+    if raw in ("pdf", "docx", "xlsx", "csv", "txt", "md"):
+        return raw
+    fname = str(rec.get("original_filename") or "").lower().strip()
+    for ext, fmt in (
+        (".pdf", "pdf"),
+        (".docx", "docx"),
+        (".xlsx", "xlsx"),
+        (".csv", "csv"),
+        (".txt", "txt"),
+        (".md", "md"),
+    ):
+        if fname.endswith(ext):
+            return fmt
     return raw
 
 
@@ -1419,14 +1435,14 @@ def parse_metadata_intent(question):
         intent["comparison_mode"] = True
 
     # 2. Exact filenames with extension
-    for m in re.finditer(r"\b([\w\-.]+\.(?:pdf|eml|msg|txt|docx|xlsx|csv))\b", q, flags=re.IGNORECASE):
+    for m in re.finditer(r"\b([\w\-.]+\.(?:pdf|eml|msg|txt|md|docx|xlsx|csv))\b", q, flags=re.IGNORECASE):
         fname = m.group(1).strip()
         if fname.lower() not in [x.lower() for x in intent["hard_filenames"]]:
             intent["hard_filenames"].append(fname)
 
     # Explicit "document/file/pdf named <name>"
     m_named = re.search(
-        r"\b(?:pdf|file|document|eml|email|report)\s+(?:named|called)\s+['\"]?([\w\-. ]+\.(?:pdf|eml|msg|txt|docx|xlsx|csv)|[\w\-]{3,})['\"]?",
+        r"\b(?:pdf|file|document|eml|email|report|spreadsheet|workbook|csv|markdown|docx|xlsx)\s+(?:named|called)\s+['\"]?([\w\-. ]+\.(?:pdf|eml|msg|txt|md|docx|xlsx|csv)|[\w\-]{3,})['\"]?",
         q,
         flags=re.IGNORECASE,
     )
@@ -1459,7 +1475,22 @@ def parse_metadata_intent(question):
     elif re.search(r"\b(?:pdf\s+(?:report|page|file|document)|the\s+pdf|in\s+pdf|attached\s+(?:pdf|report|document)|supplied\s+attachment)\b", q_low):
         intent["preferred_doc_types"].append("pdf")
 
-    if re.search(r"\b(?:final|last|closing|back)\s+page\b", q_low):
+    format_cues = [
+        ("docx", r"\b(?:only(?:\s+search|\s+use)?\s+(?:docx|word\s+docs?)|docx\s+only)\b", r"\b(?:docx|word\s+document|word\s+doc)\b"),
+        ("xlsx", r"\b(?:only(?:\s+search|\s+use)?\s+(?:xlsx|excel|spreadsheets?|workbooks?)|(?:xlsx|excel)\s+only)\b", r"\b(?:xlsx|excel|spreadsheet|workbook|worksheet|sheet\s+tab)\b"),
+        ("csv", r"\b(?:only(?:\s+search|\s+use)?\s+csvs?|csv\s+only)\b", r"\b(?:csv(?:\s+file)?)\b"),
+        ("txt", r"\b(?:only(?:\s+search|\s+use)?\s+(?:txt|text\s+files?)|txt\s+only)\b", r"\b(?:txt\s+file|plain\s+text\s+file|notes\.txt)\b"),
+        ("md", r"\b(?:only(?:\s+search|\s+use)?\s+(?:md|markdown)|markdown\s+only)\b", r"\b(?:markdown(?:\s+file)?|\.md\s+file)\b"),
+    ]
+    for fmt_name, hard_pat, soft_pat in format_cues:
+        if re.search(hard_pat, q_low):
+            if fmt_name not in intent["hard_doc_types"]:
+                intent["hard_doc_types"].append(fmt_name)
+        elif re.search(soft_pat, q_low):
+            if fmt_name not in intent["preferred_doc_types"]:
+                intent["preferred_doc_types"].append(fmt_name)
+
+    if re.search(r"\b(?:final|last|closing|back)\s+(?:page|sheet|tab)\b", q_low):
         intent["page_position_preference"] = "last"
 
     # 4. Sender extraction (hard only on explicit exclusivity; soft otherwise)

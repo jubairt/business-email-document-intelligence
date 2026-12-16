@@ -1781,6 +1781,35 @@ def _extract_email_citation_fields(chunk_record):
     return is_email, email_subject, email_sender, email_date, email_msg_id, fname
 
 
+def _extract_non_email_unit_location(chunk_record):
+    """Extract clean format-aware location descriptors (sheet name, section, or PDF page)."""
+    srefs = chunk_record.get("source_references") or {}
+    rels = chunk_record.get("relationships") or {}
+    unit_meta = srefs.get("unit_metadata") or {}
+    doc_type = str(
+        chunk_record.get("document_type")
+        or srefs.get("file_format")
+        or unit_meta.get("file_format")
+        or ""
+    ).strip().lower()
+    unit_type = str(unit_meta.get("unit_type") or "").strip().lower()
+    sheet_name = rels.get("sheet_name") or unit_meta.get("sheet_name")
+    sec = str(chunk_record.get("section_title") or "").strip()
+    pages = chunk_record.get("page_numbers") or []
+
+    if sheet_name or unit_type == "sheet":
+        return "sheet", str(sheet_name or (f"Sheet {pages[0]}" if pages else "Sheet")), sec
+
+    if doc_type in ("docx", "csv", "txt", "md") or unit_type in ("document", "table"):
+        return "unit", None, sec
+
+    if pages:
+        if len(pages) == 1:
+            return "page", f"page {pages[0]}", sec
+        return "page", f"pages {', '.join(str(p) for p in pages)}", sec
+    return "none", None, sec
+
+
 def format_source_citation(chunk_record, include_technical_id=False):
     """Build a human-readable citation strictly from actual PostgreSQL chunk and document metadata."""
     is_email, email_subject, email_sender, email_date, email_msg_id, fname = _extract_email_citation_fields(chunk_record)
@@ -1795,17 +1824,16 @@ def format_source_citation(chunk_record, include_technical_id=False):
             parts.append(f"Message-ID {email_msg_id}")
         return f"[{', '.join(parts)}]"
 
-    # PDF / document formatting
+    # PDF / document / spreadsheet formatting
     parts = [str(fname)]
-    pages = chunk_record.get("page_numbers") or []
-    if pages:
-        if len(pages) == 1:
-            parts.append(f"page {pages[0]}")
-        else:
-            parts.append(f"pages {', '.join(str(p) for p in pages)}")
-    sec = chunk_record.get("section_title")
-    if sec:
-        parts.append(str(sec).strip())
+    loc_kind, loc_val, sec = _extract_non_email_unit_location(chunk_record)
+    if loc_kind == "sheet" and loc_val:
+        parts.append(f"Sheet '{loc_val}'")
+    elif loc_kind == "page" and loc_val:
+        parts.append(loc_val)
+    if sec and (loc_kind != "sheet" or sec.lower() not in {f"sheet: {loc_val}".lower(), f"worksheet {loc_val}".lower()}):
+        if sec.lower() != str(fname).strip().lower():
+            parts.append(sec)
     return f"[{', '.join(parts)}]"
 
 
@@ -1825,12 +1853,13 @@ def _format_display_source(chunk_record, include_technical_id=False):
         return ", ".join(parts)
 
     parts = [str(fname)]
-    pages = chunk_record.get("page_numbers") or []
-    if pages:
-        if len(pages) == 1:
-            parts.append(f"page {pages[0]}")
-        else:
-            parts.append(f"pages {', '.join(str(p) for p in pages)}")
+    loc_kind, loc_val, sec = _extract_non_email_unit_location(chunk_record)
+    if loc_kind == "sheet" and loc_val:
+        parts.append(f"Sheet '{loc_val}'")
+    elif loc_kind == "page" and loc_val:
+        parts.append(loc_val)
+    elif loc_kind == "unit" and sec and sec.lower() != str(fname).strip().lower():
+        parts.append(sec)
     return f"[{', '.join(parts)}]"
 
 
@@ -1872,11 +1901,17 @@ def build_grouped_citations(citations, include_technical_id=False):
                 "source_date": cit.get("source_date"),
                 "page_numbers": [],
                 "section_titles": [],
+                "sheet_names": [],
+                "unit_types": set(),
                 "chunk_ids": [],
                 "evidence_ids": [],
             }
 
         grp = groups[key]
+        loc_kind, loc_val, _ = _extract_non_email_unit_location(cit)
+        grp["unit_types"].add(loc_kind)
+        if loc_kind == "sheet" and loc_val and loc_val not in grp["sheet_names"]:
+            grp["sheet_names"].append(loc_val)
         for p in (cit.get("page_numbers") or []):
             if p not in grp["page_numbers"]:
                 grp["page_numbers"].append(p)
@@ -1914,7 +1949,20 @@ def build_grouped_citations(citations, include_technical_id=False):
             label = ", ".join(parts)
         else:
             fname = str(grp["original_filename"] or grp["document_id"] or "Unknown document")
-            if sorted_pages:
+            doc_t = str(grp.get("document_type") or "").strip().lower()
+            if grp["sheet_names"]:
+                if len(grp["sheet_names"]) == 1:
+                    label = f"{fname} (Sheet '{grp['sheet_names'][0]}')"
+                else:
+                    quoted_sheets = ", ".join(f"'{s}'" for s in grp["sheet_names"])
+                    label = f"{fname} (Sheets {quoted_sheets})"
+            elif doc_t in ("docx", "csv", "txt", "md") or (grp["unit_types"] and grp["unit_types"].issubset({"unit", "none"})):
+                clean_secs = [s for s in grp["section_titles"] if s and s.lower() != fname.strip().lower()]
+                if len(clean_secs) == 1:
+                    label = f"{fname} ({clean_secs[0]})"
+                else:
+                    label = fname
+            elif sorted_pages:
                 if len(sorted_pages) == 1:
                     label = f"{fname} (page {sorted_pages[0]})"
                 else:
