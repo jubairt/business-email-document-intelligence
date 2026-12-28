@@ -796,36 +796,753 @@ def extract_visual_diagram_metadata(image_path, visual_rec):
                     f"No nearby color marker within 130px for '{blk['text']}' (needs visual/VLM review)"
                 )
 
-    # Detect physical vertical connector lines between flowchart nodes
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    _, bw = cv2.threshold(gray, 200, 255, cv2.THRESH_BINARY_INV)
-    vert_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 25))
-    vert_lines = cv2.morphologyEx(bw, cv2.MORPH_OPEN, vert_kernel)
-    v_cnts, _ = cv2.findContours(vert_lines, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-    for cnt in v_cnts:
-        vx, vy, vw, vh = cv2.boundingRect(cnt)
-        if vh < 25 or vw > 12:
-            continue
-        vcx = vx + vw / 2.0
-        # Find block directly above vy and directly below vy+vh
-        above = [
-            b for b in blocks
-            if b["bbox"][0] - 30 <= vcx <= b["bbox"][2] + 30 and 0 <= (vy - b["bbox"][3]) <= 45
-        ]
-        below = [
-            b for b in blocks
-            if b["bbox"][0] - 30 <= vcx <= b["bbox"][2] + 30 and 0 <= (b["bbox"][1] - (vy + vh)) <= 45
-        ]
-        if above and below:
-            parent_blk = min(above, key=lambda b: abs(vy - b["bbox"][3]))
-            child_blk = min(below, key=lambda b: abs(b["bbox"][1] - (vy + vh)))
-            if parent_blk["text"] != child_blk["text"]:
-                edge = {"parent": parent_blk["text"], "child": child_blk["text"], "connector_x": round(vcx, 1)}
-                if edge not in meta["flowchart_edges"]:
-                    meta["flowchart_edges"].append(edge)
+    # Detect physical connector lines, containers, and junctions via diagram_extractor
+    try:
+        import diagram_extractor
+        diag_res = diagram_extractor.analyze_diagram_image(image_path, ocr_items=items)
+        if diag_res and not diag_res.get("error"):
+            meta["diagram_structure"] = {
+                "elements": diag_res.get("elements") or [],
+                "connectors": diag_res.get("connectors") or [],
+                "relationships": diag_res.get("relationships") or [],
+                "sections": diag_res.get("sections") or [],
+                "alignment_groups": diag_res.get("alignment_groups") or {},
+            }
+            el_txt = {e["element_id"]: (e.get("exact_text") or e["element_id"]) for e in meta["diagram_structure"]["elements"]}
+            for r in meta["diagram_structure"]["relationships"]:
+                if r.get("relationship_type") in ("connected_to", "shared_junction_link", "parent_to_child", "arrow_to"):
+                    if r.get("source_id") and r.get("target_id"):
+                        edge = {
+                            "connector_id": r.get("connector_id"),
+                            "source_id": r["source_id"],
+                            "target_id": r["target_id"],
+                            "parent": el_txt.get(r["source_id"], r["source_id"]),
+                            "child": el_txt.get(r["target_id"], r["target_id"]),
+                            "relationship_type": r["relationship_type"],
+                            "direction": r.get("direction"),
+                            "confidence": r.get("confidence"),
+                        }
+                        meta["flowchart_edges"].append(edge)
+            if diag_res.get("timeline_structure"):
+                meta["timeline_structure"] = diag_res["timeline_structure"]
+                meta["diagram_type"] = "timeline_infographic"
+            elif meta["diagram_structure"]["connectors"] or len(meta["diagram_structure"]["sections"]) >= 1:
+                if meta["diagram_type"] == "unknown_visual" or (
+                    meta["diagram_type"] == "chart_or_bubble_diagram" and "%" not in full_text
+                ):
+                    meta["diagram_type"] = "flowchart_or_diagram"
+    except Exception:
+        pass
 
     return meta
+
+
+def reconcile_visual_reconstruction_with_diagram_geometry(
+    vision_rec,
+    diag_res,
+    page_width=None,
+    page_height=None,
+):
+    """Enrich a Gemini Vision reconstruction with deterministic diagram geometry.
+
+    - Clarifies 0-1000 normalized vs pixel coordinate systems.
+    - Backfills missing icon bounding boxes from deterministic icon detection.
+    - Attaches hierarchical timeline_structure when detected.
+    """
+    if not isinstance(vision_rec, dict) or not isinstance(diag_res, dict):
+        return vision_rec
+
+    dims = diag_res.get("image_dimensions_px") or {}
+    w_px = float(page_width or dims.get("width") or 0)
+    h_px = float(page_height or dims.get("height") or 0)
+
+    els = vision_rec.get("visual_elements") or []
+    rels = vision_rec.get("relationships") or []
+
+    all_coords = [
+        v for el in els if isinstance(el.get("bounding_box"), (list, tuple)) and len(el["bounding_box"]) == 4
+        for v in el["bounding_box"] if isinstance(v, (int, float))
+    ]
+    is_norm_1000 = bool(all_coords) and max(all_coords) <= 1000.0 and (w_px > 1050 or h_px > 1050)
+    if is_norm_1000 and vision_rec.get("page_coordinate_system") == "200dpi_px":
+        vision_rec["original_coordinate_system_label"] = "200dpi_px"
+        vision_rec["page_coordinate_system"] = "normalized_1000"
+        vision_rec["coordinate_convention"] = "bounding_box is [y_min, x_min, y_max, x_max] on 0..1000; bbox_px is [x_min, y_min, x_max, y_max] in rendered_page_pixels"
+
+    if is_norm_1000 and w_px > 0 and h_px > 0:
+        for el in els:
+            bb = el.get("bounding_box")
+            if isinstance(bb, (list, tuple)) and len(bb) == 4 and el.get("bbox_px") is None:
+                y0n, x0n, y1n, x1n = [float(v) for v in bb]
+                el["bbox_normalized"] = [y0n, x0n, y1n, x1n]
+                el["bbox_px"] = [
+                    round(x0n / 1000.0 * w_px, 1),
+                    round(y0n / 1000.0 * h_px, 1),
+                    round(x1n / 1000.0 * w_px, 1),
+                    round(y1n / 1000.0 * h_px, 1),
+                ]
+
+    icon_parent = {}
+    for r in rels:
+        if r.get("relationship_type") == "belongs_to_panel" and r.get("source_id") and r.get("target_id"):
+            icon_parent[r["source_id"]] = r["target_id"]
+
+    det_els = diag_res.get("elements") or []
+    det_icons_by_parent = {}
+    for de in det_els:
+        if de.get("element_type") == "icon_or_decoration" and de.get("container_id"):
+            det_icons_by_parent.setdefault(de["container_id"], []).append(de)
+    for lst in det_icons_by_parent.values():
+        lst.sort(key=lambda x: (x["bbox_px"][0], x["bbox_px"][1]))
+
+    det_boxes = [
+        de for de in det_els
+        if de.get("element_type") in ("text_box", "section_container") and de.get("exact_text")
+    ]
+
+    el_by_id = {e.get("element_id"): e for e in els if e.get("element_id")}
+    vision_icons_by_parent = {}
+    for e in els:
+        if e.get("element_type") == "icon_or_decoration":
+            pid = icon_parent.get(e.get("element_id"))
+            if pid:
+                vision_icons_by_parent.setdefault(pid, []).append(e)
+
+    for pid, v_icons in vision_icons_by_parent.items():
+        pel = el_by_id.get(pid)
+        if not pel:
+            continue
+        ptxt = re.sub(r"\s+", " ", str(pel.get("exact_text") or "").strip()).lower()
+        p_px = pel.get("bbox_px")
+        best_det = None
+        best_score = -1.0
+        for db in det_boxes:
+            dtxt = re.sub(r"\s+", " ", str(db.get("exact_text") or "").strip()).lower()
+            score = 0.0
+            if ptxt and dtxt and (ptxt[:35] in dtxt or dtxt[:35] in ptxt):
+                score += 2.0
+            if p_px and db.get("bbox_px"):
+                bx0, by0, bx1, by1 = p_px
+                dx0, dy0, dx1, dy1 = db["bbox_px"]
+                ix0, iy0 = max(bx0, dx0), max(by0, dy0)
+                ix1, iy1 = min(bx1, dx1), min(by1, dy1)
+                inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+                union = max(1.0, (bx1 - bx0) * (by1 - by0) + (dx1 - dx0) * (dy1 - dy0) - inter)
+                score += inter / union
+            if score > best_score:
+                best_score = score
+                best_det = db
+
+        if best_det is not None and best_score >= 0.4:
+            d_icons = det_icons_by_parent.get(best_det["element_id"], [])
+            if len(d_icons) == len(v_icons):
+                for vi, di in zip(v_icons, d_icons):
+                    if vi.get("bounding_box") is None:
+                        vi["bounding_box"] = di["bbox_normalized"]
+                    vi["bbox_normalized"] = di["bbox_normalized"]
+                    vi["bbox_px"] = di["bbox_px"]
+                    vi["container_id"] = pid
+                    vi["visual_properties"] = di.get("visual_properties")
+
+    tl = diag_res.get("timeline_structure")
+    if tl:
+        vision_rec["timeline_structure"] = tl
+        uncertain_items = list(vision_rec.get("uncertain_items") or [])
+        for grp in tl.get("timeline") or []:
+            for ev in grp.get("events") or []:
+                if ev.get("uncertainty"):
+                    note = f"{ev['event_id']} ({grp.get('period')}): {ev['uncertainty']}"
+                    if note not in uncertain_items:
+                        uncertain_items.append(note)
+        vision_rec["uncertain_items"] = uncertain_items
+
+    return vision_rec
+
+
+def _normalize_period_key(text):
+    """Normalize a period string like '2024-25' or '2024/25' into a canonical tuple ('2024', '25')."""
+    m = re.search(r"\b(\d{4})[-–/](\d{2,4})\b", str(text or ""))
+    if not m:
+        return None
+    y1, y2 = m.group(1), m.group(2)
+    return (y1, y2[-2:] if len(y2) == 4 else y2)
+
+
+_DECLINE_CUE_RE = re.compile(
+    r"\b(?:fell|fall|fallen|declined|decline|decreased|decrease|dropped|drop|contracted|contraction|reduced|reduction|down)\s+(?:by\s+)?$",
+    re.IGNORECASE,
+)
+
+
+def _extract_numeric_tokens_with_units(text):
+    """Extract numeric/percentage values (e.g. '0.4%', '-0.9%', '£1.24bn') from prose."""
+    out = []
+    s = str(text or "")
+    for m in re.finditer(r"(-?\d+(?:\.\d+)?)\s*(%|percent|bn|billion|m|million)?", s, re.IGNORECASE):
+        raw = m.group(0).strip()
+        num_str = m.group(1)
+        unit = (m.group(2) or "").lower()
+        # Skip 4-digit years unless accompanied by % or currency/unit
+        if re.fullmatch(r"\d{4}", num_str) and not unit:
+            continue
+        try:
+            val = float(num_str)
+        except ValueError:
+            continue
+        prefix = s[max(0, m.start() - 32) : m.start()]
+        signed_val = -abs(val) if (val > 0 and _DECLINE_CUE_RE.search(prefix)) else val
+        out.append({"raw": raw, "val": val, "signed_val": signed_val, "unit": unit, "is_pct": unit in ("%", "percent")})
+    return out
+
+
+def reconcile_kpi_infographic_reconstruction(
+    vision_rec,
+    page_number=None,
+    page_references=None,
+    page_width=None,
+    page_height=None,
+):
+    """Generically recover KPI hierarchy, missing relationships, and numerical discrepancies.
+
+    Operates on any visual reconstruction containing `kpi_card` elements without
+    hardcoding KPI names, periods, or values.
+    """
+    if not isinstance(vision_rec, dict):
+        return vision_rec
+
+    els = vision_rec.get("visual_elements") or []
+    kpi_cards = [e for e in els if e.get("element_type") == "kpi_card"]
+    if not kpi_cards:
+        return vision_rec
+
+    # Normalize 0..1000 coordinates if mislabeled as 200dpi_px
+    w_px = float(page_width or 0)
+    h_px = float(page_height or 0)
+    all_coords = [
+        v for el in els if isinstance(el.get("bounding_box"), (list, tuple)) and len(el["bounding_box"]) == 4
+        for v in el["bounding_box"] if isinstance(v, (int, float))
+    ]
+    is_norm_1000 = bool(all_coords) and max(all_coords) <= 1000.0 and (w_px > 1050 or h_px > 1050)
+    if is_norm_1000 and vision_rec.get("page_coordinate_system") == "200dpi_px":
+        vision_rec["original_coordinate_system_label"] = "200dpi_px"
+        vision_rec["page_coordinate_system"] = "normalized_1000"
+        vision_rec["coordinate_convention"] = (
+            "bounding_box is [y_min, x_min, y_max, x_max] on 0..1000; "
+            "bbox_px is [x_min, y_min, x_max, y_max] in rendered_page_pixels"
+        )
+    if is_norm_1000 and w_px > 0 and h_px > 0:
+        for el in els:
+            bb = el.get("bounding_box")
+            if isinstance(bb, (list, tuple)) and len(bb) == 4 and el.get("bbox_px") is None:
+                y0n, x0n, y1n, x1n = [float(v) for v in bb]
+                el["bbox_normalized"] = [y0n, x0n, y1n, x1n]
+                el["bbox_px"] = [
+                    round(x0n / 1000.0 * w_px, 1),
+                    round(y0n / 1000.0 * h_px, 1),
+                    round(x1n / 1000.0 * w_px, 1),
+                    round(y1n / 1000.0 * h_px, 1),
+                ]
+
+    def _bbox(el):
+        bb = el.get("bounding_box") or el.get("bbox_normalized")
+        if isinstance(bb, (list, tuple)) and len(bb) == 4:
+            return [float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])]
+        return None
+
+    def _y0(el):
+        b = _bbox(el)
+        return b[0] if b else float(el.get("reading_order") or 0) * 10.0
+
+    def _x0(el):
+        b = _bbox(el)
+        return b[1] if b else 0.0
+
+    rels = list(vision_rec.get("relationships") or [])
+    seen_rels = {
+        (r.get("source_id"), r.get("target_id"), r.get("relationship_type"))
+        for r in rels
+    }
+
+    def _add_rel(src_id, tgt_id, rel_type, evidence):
+        if not src_id or not tgt_id:
+            return
+        key = (src_id, tgt_id, rel_type)
+        if key in seen_rels:
+            return
+        seen_rels.add(key)
+        rels.append({
+            "source_id": src_id,
+            "target_id": tgt_id,
+            "relationship_type": rel_type,
+            "direction": "source_to_target",
+            "evidence": evidence,
+            "confidence": "high",
+            "uncertainty": None,
+        })
+
+    headings = sorted([e for e in els if e.get("element_type") == "heading"], key=_y0)
+    paragraphs = sorted([e for e in els if e.get("element_type") == "paragraph"], key=lambda e: (_y0(e), _x0(e)))
+    icons = [e for e in els if e.get("element_type") == "icon_or_decoration"]
+    footnotes = [e for e in els if e.get("element_type") == "footnote"]
+    data_values = [e for e in els if e.get("element_type") == "data_value"]
+
+    main_heading = headings[0] if headings else None
+    so_heading = headings[1] if len(headings) > 1 else None
+    first_kpi_y = min(_y0(k) for k in kpi_cards)
+
+    # Link main heading -> intro paragraph(s) above SO heading (or above KPIs)
+    so_y = _y0(so_heading) if so_heading else first_kpi_y
+    intro_para = None
+    for p in paragraphs:
+        if _y0(p) < so_y and (not main_heading or _y0(p) >= _y0(main_heading)):
+            intro_para = p
+            if main_heading:
+                _add_rel(main_heading["element_id"], p["element_id"], "has_description", "Introductory paragraph under main heading")
+            break
+
+    # Link SO heading -> icon, objective description, and intro columns
+    so_desc = None
+    intro_columns = []
+    if so_heading:
+        if main_heading:
+            _add_rel(main_heading["element_id"], so_heading["element_id"], "contains_section", "Strategic objective under main heading")
+        so_b = _bbox(so_heading)
+        for ic in icons:
+            ic_b = _bbox(ic)
+            if so_b and ic_b and abs((ic_b[0] + ic_b[2]) / 2.0 - (so_b[0] + so_b[2]) / 2.0) <= 60:
+                _add_rel(ic["element_id"], so_heading["element_id"], "belongs_to_panel", "Strategic objective icon associated with SO panel")
+
+        above_kpi_paras = [p for p in paragraphs if so_y < _y0(p) < first_kpi_y]
+        if above_kpi_paras:
+            # First paragraph near SO heading is its objective description if narrow/short or above columns
+            so_desc = above_kpi_paras[0]
+            _add_rel(so_heading["element_id"], so_desc["element_id"], "has_description", "Objective description under strategic objective heading")
+            intro_columns = sorted(above_kpi_paras[1:], key=lambda p: (_y0(p) // 40, _x0(p)))
+            for col in intro_columns:
+                _add_rel(so_heading["element_id"], col["element_id"], "has_intro_text", "Introductory column under strategic objective")
+            for c_idx in range(len(intro_columns) - 1):
+                c1, c2 = intro_columns[c_idx], intro_columns[c_idx + 1]
+                b1, b2 = _bbox(c1), _bbox(c2)
+                if b1 and b2 and abs(b1[0] - b2[0]) <= 30 and b2[1] > b1[3] - 20:
+                    _add_rel(c1["element_id"], c2["element_id"], "continues_to", "Left-to-right multi-column reading order continuation")
+    else:
+        intro_columns = [p for p in paragraphs if _y0(p) < first_kpi_y and p is not intro_para]
+        if main_heading:
+            for col in intro_columns:
+                _add_rel(main_heading["element_id"], col["element_id"], "has_intro_text", "Introductory text under main heading")
+
+    # Identify KPI title cards vs metric label cards generically:
+    # A KPI title card is either prefixed with "KPI:" or sits at the same y-band as a definition paragraph to its right.
+    kpi_cards_sorted = sorted(kpi_cards, key=lambda k: (_y0(k), _x0(k)))
+    kpi_paras = [p for p in paragraphs if _y0(p) >= first_kpi_y - 10]
+
+    def _has_side_definition(card):
+        cb = _bbox(card)
+        if not cb:
+            return False
+        for p in kpi_paras:
+            pb = _bbox(p)
+            if pb and 0 <= (pb[1] - cb[3]) <= 60 and abs(pb[0] - cb[0]) <= 20:
+                return True
+        return False
+
+    explicit_kpi_titles = [
+        k for k in kpi_cards_sorted
+        if str(k.get("exact_text") or "").strip().lower().startswith("kpi:")
+    ]
+    title_cards = explicit_kpi_titles or [k for k in kpi_cards_sorted if _has_side_definition(k)] or kpi_cards_sorted
+
+    # Map existing label_for_value relationships (period -> value)
+    period_to_val = {}
+    val_to_period = {}
+    for r in rels:
+        if r.get("relationship_type") == "label_for_value" and r.get("source_id") and r.get("target_id"):
+            period_to_val[r["source_id"]] = r["target_id"]
+            val_to_period[r["target_id"]] = r["source_id"]
+
+    el_by_id = {e.get("element_id"): e for e in els if e.get("element_id")}
+    parent_section_el = so_heading or main_heading
+
+    kpi_groups = []
+    all_discrepancies = []
+
+    for k_idx, tcard in enumerate(title_cards):
+        band_y0 = _y0(tcard) - 10
+        band_y1 = _y0(title_cards[k_idx + 1]) - 10 if k_idx + 1 < len(title_cards) else 10000.0
+
+        if parent_section_el:
+            _add_rel(parent_section_el["element_id"], tcard["element_id"], "contains_kpi", f"KPI section under {parent_section_el.get('exact_text')}")
+
+        band_cards = [k for k in kpi_cards_sorted if band_y0 <= _y0(k) < band_y1 and k is not tcard]
+        metric_label_el = band_cards[0] if band_cards else None
+        if metric_label_el:
+            _add_rel(tcard["element_id"], metric_label_el["element_id"], "has_metric_label", "KPI metric label associated with KPI title")
+
+        band_paras = [p for p in kpi_paras if band_y0 <= _y0(p) < band_y1]
+        # Definition paragraph sits alongside tcard (smaller y0); explanatory paragraph sits below in metric row
+        def_el = None
+        exp_el = None
+        tb = _bbox(tcard)
+        for p in band_paras:
+            pb = _bbox(p)
+            if tb and pb and pb[0] <= tb[2] + 15 and def_el is None:
+                def_el = p
+            else:
+                exp_el = p
+        if def_el:
+            _add_rel(tcard["element_id"], def_el["element_id"], "has_definition", "KPI definition paired with KPI title")
+        if exp_el:
+            _add_rel(tcard["element_id"], exp_el["element_id"], "has_explanation", "KPI explanatory narrative paired with KPI")
+
+        band_dvals = sorted([d for d in data_values if band_y0 <= _y0(d) < band_y1], key=lambda d: (_y0(d), _x0(d)))
+        # Ensure period_lbl -> val_el links exist if label_for_value wasn't emitted
+        value_els = [d for d in band_dvals if d["element_id"] in val_to_period]
+        if not value_els:
+            # Fallback: pair vertically stacked data_values in same x column
+            period_cands = [d for d in band_dvals if _normalize_period_key(d.get("exact_text")) is not None]
+            val_cands = [d for d in band_dvals if d not in period_cands]
+            for pc in period_cands:
+                pb = _bbox(pc)
+                best_vc = min(
+                    val_cands,
+                    key=lambda vc: abs(((_bbox(vc)[1] + _bbox(vc)[3]) / 2.0) - ((pb[1] + pb[3]) / 2.0)) if pb and _bbox(vc) else 9999.0,
+                    default=None,
+                )
+                if best_vc is not None:
+                    _add_rel(pc["element_id"], best_vc["element_id"], "label_for_value", "Period label above metric value")
+                    period_to_val[pc["element_id"]] = best_vc["element_id"]
+                    val_to_period[best_vc["element_id"]] = pc["element_id"]
+            value_els = val_cands
+
+        kpi_values = []
+        for vel in value_els:
+            pid = val_to_period.get(vel["element_id"])
+            pel = el_by_id.get(pid) if pid else None
+            p_str = (pel.get("exact_text") if pel else vel.get("period_or_context")) or ""
+            _add_rel(tcard["element_id"], vel["element_id"], "has_value", f"Metric value for {p_str or 'period'}")
+            if metric_label_el:
+                _add_rel(metric_label_el["element_id"], vel["element_id"], "has_value", f"Metric label value for {p_str or 'period'}")
+            kpi_values.append({
+                "period": p_str,
+                "value": vel.get("exact_text"),
+                "period_element_id": pid,
+                "value_element_id": vel["element_id"],
+                "value_bounding_box": vel.get("bounding_box"),
+            })
+
+        # Check for numerical discrepancies between chart values and explanatory prose for the same period
+        kpi_discrepancies = []
+        if exp_el and exp_el.get("exact_text"):
+            exp_text = str(exp_el["exact_text"])
+            sentences = re.split(r"(?<=[.!?])\s+", exp_text)
+            for kv in kpi_values:
+                p_norm = _normalize_period_key(kv["period"])
+                chart_toks = _extract_numeric_tokens_with_units(kv["value"])
+                if not p_norm or not chart_toks:
+                    continue
+                chart_num = chart_toks[0]
+                for sent in sentences:
+                    if _normalize_period_key(sent) != p_norm:
+                        continue
+                    sent_toks = [t for t in _extract_numeric_tokens_with_units(sent) if t["is_pct"] == chart_num["is_pct"]]
+                    if not sent_toks:
+                        continue
+                    if all(abs(t["signed_val"] - chart_num["val"]) > 1e-6 for t in sent_toks):
+                        disc = {
+                            "kpi_id": f"kpi_{k_idx + 1:02d}",
+                            "kpi_title": tcard.get("exact_text"),
+                            "kpi_element_id": tcard["element_id"],
+                            "period": kv["period"],
+                            "chart_value": kv["value"],
+                            "chart_element_id": kv["value_element_id"],
+                            "chart_bounding_box": kv["value_bounding_box"],
+                            "prose_value": sent_toks[0]["raw"],
+                            "prose_element_id": exp_el["element_id"],
+                            "prose_bounding_box": exp_el.get("bounding_box"),
+                            "prose_sentence": sent,
+                            "discrepancy_type": "chart_vs_explanatory_prose_mismatch",
+                            "resolution_policy": "preserve_both_values_without_silent_correction",
+                        }
+                        kpi_discrepancies.append(disc)
+                        all_discrepancies.append(disc)
+
+        element_ids = [tcard["element_id"]]
+        if def_el:
+            element_ids.append(def_el["element_id"])
+        if metric_label_el:
+            element_ids.append(metric_label_el["element_id"])
+        for kv in kpi_values:
+            if kv["period_element_id"]:
+                element_ids.append(kv["period_element_id"])
+            element_ids.append(kv["value_element_id"])
+        if exp_el:
+            element_ids.append(exp_el["element_id"])
+
+        kpi_groups.append({
+            "kpi_id": f"kpi_{k_idx + 1:02d}",
+            "title": tcard.get("exact_text"),
+            "title_element_id": tcard["element_id"],
+            "definition": def_el.get("exact_text") if def_el else None,
+            "definition_element_id": def_el["element_id"] if def_el else None,
+            "metric_label": metric_label_el.get("exact_text") if metric_label_el else None,
+            "metric_label_element_id": metric_label_el["element_id"] if metric_label_el else None,
+            "values": kpi_values,
+            "explanation": exp_el.get("exact_text") if exp_el else None,
+            "explanation_element_id": exp_el["element_id"] if exp_el else None,
+            "element_ids": element_ids,
+            "discrepancies": kpi_discrepancies,
+        })
+
+    # Link source attribution footnotes to main heading / page
+    for fn in footnotes:
+        if main_heading:
+            _add_rel(fn["element_id"], main_heading["element_id"], "source_for", "Source attribution for KPI infographic page")
+
+    vision_rec["relationships"] = rels
+    vision_rec["kpi_structure"] = {
+        "type": "kpi_infographic",
+        "page_references": page_references,
+        "main_heading": {
+            "element_id": main_heading["element_id"],
+            "text": main_heading.get("exact_text"),
+        } if main_heading else None,
+        "intro_paragraph": {
+            "element_id": intro_para["element_id"],
+            "text": intro_para.get("exact_text"),
+        } if intro_para else None,
+        "strategic_objective": {
+            "element_id": so_heading["element_id"],
+            "title": so_heading.get("exact_text"),
+            "description_element_id": so_desc["element_id"] if so_desc else None,
+            "description": so_desc.get("exact_text") if so_desc else None,
+            "icon_element_ids": [
+                r["source_id"] for r in rels
+                if r.get("relationship_type") == "belongs_to_panel" and r.get("target_id") == so_heading["element_id"]
+            ],
+        } if so_heading else None,
+        "intro_columns": [
+            {"element_id": c["element_id"], "text": c.get("exact_text")}
+            for c in intro_columns
+        ],
+        "kpis": kpi_groups,
+        "source_attributions": [
+            {"element_id": fn["element_id"], "text": fn.get("exact_text")}
+            for fn in footnotes
+        ],
+        "discrepancies": all_discrepancies,
+    }
+
+    if all_discrepancies:
+        unc_items = list(vision_rec.get("uncertain_items") or [])
+        for d in all_discrepancies:
+            note = (
+                f"Numerical discrepancy in {d['kpi_id']} ({d['kpi_title']}) for {d['period']}: "
+                f"chart ({d['chart_element_id']}) shows {d['chart_value']} vs "
+                f"explanatory prose ({d['prose_element_id']}) states {d['prose_value']}."
+            )
+            if note not in unc_items:
+                unc_items.append(note)
+        vision_rec["uncertain_items"] = unc_items
+
+    return vision_rec
+
+
+def _is_cross_column_continuation(left_text, right_text):
+    """Detect generically whether left-column text continues mid-sentence/clause into right-column text."""
+    lt = str(left_text or "").rstrip()
+    rt = str(right_text or "").lstrip()
+    if not lt or not rt:
+        return False
+    # Open parenthesis or bracket without matching close, or trailing comma/hyphen/conjunction
+    open_parens = lt.count("(") - lt.count(")")
+    if open_parens > 0:
+        return True
+    if lt.endswith((",", "-", "–", "—", ";")):
+        return True
+    if not lt.endswith((".", "!", "?", ":", '"', "'")) and rt[0].islower():
+        return True
+    return False
+
+
+def _detect_ocr_acronym_discrepancies(ocr_text, visual_text):
+    """Generically detect uppercase acronym OCR confusions (e.g. 'AllB'/'AlIB' vs 'AIIB') without altering raw OCR."""
+    if not ocr_text or not visual_text:
+        return []
+    ocr_tokens = set(re.findall(r"\b[A-Z][A-Za-z0-9]{1,10}\b", str(ocr_text)))
+    vis_tokens = set(re.findall(r"\b[A-Z]{2,10}\b", str(visual_text)))
+    discrepancies = []
+    for otok in sorted(ocr_tokens):
+        if otok in vis_tokens:
+            continue
+        norm_o = re.sub(r"[l1]", "I", otok)
+        if norm_o in vis_tokens and norm_o != otok:
+            discrepancies.append({
+                "original_ocr_token": otok,
+                "verified_visual_token": norm_o,
+                "discrepancy_type": "uppercase_acronym_l_to_I_ocr_confusion",
+                "evidence": f"OCR read '{otok}' while visual reconstruction and source image show '{norm_o}'.",
+                "resolution_policy": "preserve_raw_ocr_and_record_verified_correction",
+            })
+    return discrepancies
+
+
+def reconcile_multicolumn_and_table_visual_reconstruction(
+    vision_rec,
+    page_record=None,
+    page_references=None,
+    page_width=None,
+    page_height=None,
+):
+    """Generically recover two-column reading order, cross-column continuations, section links,
+    coordinate normalization, and OCR acronym discrepancies on mixed table/text/visual pages.
+    """
+    if not isinstance(vision_rec, dict):
+        return vision_rec
+    if vision_rec.get("timeline_structure") or vision_rec.get("kpi_structure"):
+        return vision_rec
+
+    els = vision_rec.get("visual_elements") or []
+    if not els:
+        return vision_rec
+
+    # Normalize 0..1000 coordinates if mislabeled as 200dpi_px
+    w_px = float(page_width or 0)
+    h_px = float(page_height or 0)
+    all_coords = [
+        v for el in els if isinstance(el.get("bounding_box"), (list, tuple)) and len(el["bounding_box"]) == 4
+        for v in el["bounding_box"] if isinstance(v, (int, float))
+    ]
+    is_norm_1000 = bool(all_coords) and max(all_coords) <= 1000.0 and (w_px > 1050 or h_px > 1050)
+    if is_norm_1000 and vision_rec.get("page_coordinate_system") == "200dpi_px":
+        vision_rec["original_coordinate_system_label"] = "200dpi_px"
+        vision_rec["page_coordinate_system"] = "normalized_1000"
+        vision_rec["coordinate_convention"] = (
+            "bounding_box is [y_min, x_min, y_max, x_max] on 0..1000; "
+            "bbox_px is [x_min, y_min, x_max, y_max] in rendered_page_pixels"
+        )
+    if is_norm_1000 and w_px > 0 and h_px > 0:
+        for el in els:
+            bb = el.get("bounding_box")
+            if isinstance(bb, (list, tuple)) and len(bb) == 4 and el.get("bbox_px") is None:
+                y0n, x0n, y1n, x1n = [float(v) for v in bb]
+                el["bbox_normalized"] = [y0n, x0n, y1n, x1n]
+                el["bbox_px"] = [
+                    round(x0n / 1000.0 * w_px, 1),
+                    round(y0n / 1000.0 * h_px, 1),
+                    round(x1n / 1000.0 * w_px, 1),
+                    round(y1n / 1000.0 * h_px, 1),
+                ]
+
+    def _bb(el):
+        b = el.get("bounding_box") or el.get("bbox_normalized")
+        return [float(b[0]), float(b[1]), float(b[2]), float(b[3])] if isinstance(b, (list, tuple)) and len(b) == 4 else None
+
+    rels = list(vision_rec.get("relationships") or [])
+    seen_rels = {(r.get("source_id"), r.get("target_id"), r.get("relationship_type")) for r in rels}
+
+    def _add_rel(src_id, tgt_id, rel_type, evidence):
+        if not src_id or not tgt_id:
+            return
+        key = (src_id, tgt_id, rel_type)
+        if key in seen_rels:
+            return
+        seen_rels.add(key)
+        rels.append({
+            "source_id": src_id,
+            "target_id": tgt_id,
+            "relationship_type": rel_type,
+            "direction": "source_to_target",
+            "evidence": evidence,
+            "confidence": "high",
+            "uncertainty": None,
+        })
+
+    # Detect two-column prose blocks (narrow width < 45% of page width, side-by-side left/right)
+    prose_els = [
+        e for e in els
+        if e.get("element_type") in ("heading", "paragraph")
+        and _bb(e) is not None
+        and (_bb(e)[3] - _bb(e)[1]) <= 450.0
+        and _bb(e)[0] > 30.0
+    ]
+    left_col = sorted([e for e in prose_els if _bb(e)[1] < 480.0 and _bb(e)[3] <= 520.0], key=lambda e: _bb(e)[0])
+    right_col = sorted([e for e in prose_els if _bb(e)[1] >= 480.0], key=lambda e: _bb(e)[0])
+
+    col_ordered_els = left_col + right_col if (left_col and right_col) else sorted(prose_els, key=lambda e: (_bb(e)[0], _bb(e)[1]))
+
+    # Link headings to their section paragraphs and detect cross-column continuations
+    cur_heading = None
+    sections_out = []
+    cur_sec = None
+    for el in col_ordered_els:
+        if el.get("element_type") == "heading":
+            cur_heading = el
+            cur_sec = {
+                "heading_element_id": el["element_id"],
+                "heading": el.get("exact_text"),
+                "paragraph_elements": [],
+            }
+            sections_out.append(cur_sec)
+        elif el.get("element_type") == "paragraph":
+            if cur_heading is not None:
+                rel_t = "has_description" if not cur_sec["paragraph_elements"] else "has_body_text"
+                _add_rel(cur_heading["element_id"], el["element_id"], rel_t, f"Paragraph belongs to section '{cur_heading.get('exact_text')}'")
+                cur_sec["paragraph_elements"].append({
+                    "element_id": el["element_id"],
+                    "text": el.get("exact_text"),
+                    "column": "left" if el in left_col else ("right" if el in right_col else "single"),
+                })
+
+    continuations = []
+    if left_col and right_col:
+        left_paras = [e for e in left_col if e.get("element_type") == "paragraph"]
+        right_paras = [e for e in right_col if e.get("element_type") == "paragraph"]
+        if left_paras and right_paras:
+            lp = left_paras[-1]
+            rp = right_paras[0]
+            if _is_cross_column_continuation(lp.get("exact_text"), rp.get("exact_text")):
+                _add_rel(
+                    lp["element_id"],
+                    rp["element_id"],
+                    "continues_to",
+                    "Cross-column sentence/clause continuation from left column to right column",
+                )
+                continuations.append({
+                    "from_element_id": lp["element_id"],
+                    "to_element_id": rp["element_id"],
+                    "from_tail": str(lp.get("exact_text") or "")[-60:],
+                    "to_head": str(rp.get("exact_text") or "")[:60],
+                })
+
+    # Link footer to page top heading if present
+    top_heading = next((e for e in els if e.get("element_type") == "heading"), None)
+    for fn in [e for e in els if e.get("element_type") == "footnote"]:
+        if top_heading:
+            _add_rel(fn["element_id"], top_heading["element_id"], "footer_of", "Page footer metadata")
+
+    # Check for OCR acronym discrepancies against raw OCR markdown / local visual items
+    ocr_discs = []
+    if isinstance(page_record, dict):
+        cont = page_record.get("content") or {}
+        raw_ocr = cont.get("ocr_extracted_markdown") or ""
+        vis_full_text = "\n".join(str(e.get("exact_text") or "") for e in els if e.get("exact_text"))
+        ocr_discs.extend(_detect_ocr_acronym_discrepancies(raw_ocr, vis_full_text))
+        for item in (cont.get("local_visual_items") or []):
+            for d in _detect_ocr_acronym_discrepancies(item.get("text") or "", vis_full_text):
+                if d["original_ocr_token"] not in {x["original_ocr_token"] for x in ocr_discs}:
+                    ocr_discs.append(d)
+
+    vision_rec["relationships"] = rels
+    if sections_out or continuations or ocr_discs:
+        vision_rec["multicolumn_structure"] = {
+            "type": "multicolumn_sections",
+            "page_references": page_references,
+            "sections": sections_out,
+            "cross_column_continuations": continuations,
+            "ocr_corrections": ocr_discs,
+        }
+
+    return vision_rec
 
 
 def _parse_financial_number(raw_text):
@@ -1041,6 +1758,100 @@ def _docling_bbox_to_topleft(bbox_obj, page_height=None):
     return [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)]
 
 
+def _repair_merged_date_headers(cols):
+    """Repair merged date headers, displaced prefixes, multi-year merges, and scrambled 2-level scope headers."""
+    out = [str(c).strip() for c in cols]
+    i = 0
+    while i < len(out) - 1:
+        if out[i] and out[i + 1] == "":
+            parts = re.findall(r"At\s+\d{1,2}\s+[A-Za-z]+\s+\d{4}", out[i])
+            if len(parts) >= 2:
+                empties = 0
+                while i + 1 + empties < len(out) and out[i + 1 + empties] == "":
+                    empties += 1
+                if empties >= len(parts) - 1:
+                    for k, part in enumerate(parts):
+                        out[i + k] = part
+                    i += len(parts)
+                    continue
+        if not re.search(r"At\s+\d{1,2}\s+[A-Za-z]+\s+\d{4}", out[i + 1]):
+            m_displaced = re.match(r"^(At)\s+(.+?)\s+(\d{1,2}\s+[A-Za-z]+\s+\d{4})$", out[i + 1])
+            if m_displaced:
+                prefix = m_displaced.group(2).strip()
+                if prefix and "At " not in prefix and not out[i].lower().startswith(prefix.lower()):
+                    out[i] = f"{prefix} {out[i]}".strip() if out[i] else prefix
+                    out[i + 1] = f"{m_displaced.group(1)} {m_displaced.group(3)}"
+        i += 1
+
+    # Split space-separated period labels (YYYY-YY, YYYY, Q1-Q4 YYYY, Month YYYY) merged into one cell across adjacent empty cells
+    period_patterns = [
+        r"(?:19|20)\d{2}-\d{2}",
+        r"Q[1-4]\s*(?:19|20)\d{2}",
+        r"(?:19|20)\d{2}\s*Q[1-4]",
+        r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(?:19|20)\d{2}",
+        r"(?:19|20)\d{2}",
+    ]
+    period_union_re = re.compile(r"\b(?:" + "|".join(period_patterns) + r")\b", re.IGNORECASE)
+    for idx in range(len(out)):
+        cell = out[idx]
+        if not cell:
+            continue
+        periods = period_union_re.findall(cell)
+        # Strip stray single-digit OCR noise after a period token (e.g. '2022-23 2') when other period headers exist
+        if len(periods) == 1 and re.fullmatch(r"(?:" + "|".join(period_patterns) + r")\s+\d", cell, re.IGNORECASE):
+            if sum(1 for c in out if period_union_re.search(c)) >= 2:
+                out[idx] = periods[0]
+            continue
+        if len(periods) >= 2 and re.fullmatch(r"(?:(?:" + "|".join(period_patterns) + r")\s*)+", cell, re.IGNORECASE):
+            k = len(periods)
+            # Check empty slots immediately to the left (including idx)
+            left_start = idx
+            while left_start > 0 and out[left_start - 1] == "" and (idx - left_start + 1) < k:
+                left_start -= 1
+            if idx - left_start + 1 == k:
+                for offset, p_lbl in enumerate(periods):
+                    out[left_start + offset] = p_lbl
+                continue
+            # Otherwise check empty slots immediately to the right
+            right_end = idx
+            while right_end + 1 < len(out) and out[right_end + 1] == "" and (right_end - idx + 1) < k:
+                right_end += 1
+            if right_end - idx + 1 == k:
+                for offset, p_lbl in enumerate(periods):
+                    out[idx + offset] = p_lbl
+
+    # Generic 2-level <period>.<sub_header> deduplication across arbitrary column counts (never invents missing words)
+    multi_lvl_re = re.compile(r"^(" + "|".join(period_patterns) + r")\.(.+)$", re.IGNORECASE)
+    for idx in range(len(out)):
+        m_ml = multi_lvl_re.match(out[idx])
+        if not m_ml:
+            continue
+        period_lbl = m_ml.group(1).strip()
+        sub_tokens = m_ml.group(2).strip().split()
+        dedup_tokens = []
+        seen_words = set()
+        for tok in sub_tokens:
+            low_t = tok.lower()
+            if dedup_tokens and dedup_tokens[-1].lower() == low_t:
+                continue
+            if re.search(r"[a-z]{2,}", low_t) or low_t in ("&", "/"):
+                if low_t in seen_words:
+                    continue
+                seen_words.add(low_t)
+            dedup_tokens.append(tok)
+        cleaned_sub = " ".join(dedup_tokens).strip()
+        if cleaned_sub:
+            out[idx] = f"{period_lbl}.{cleaned_sub}"
+
+    # DEF-05: Separate superscript footnote marker attached to standalone currency unit in col 0 (e.g. '£56')
+    if out and re.fullmatch(r"[£$€]\d{1,3}", out[0]):
+        curr = out[0][0]
+        fn = out[0][1:]
+        out[0] = f"{curr} (footnote {fn})"
+
+    return out
+
+
 def extract_table_signatures(docling_doc, page_height=None):
     """Extract column headers, row keys, full cell data, and table/cell bboxes where available."""
     sigs = []
@@ -1052,7 +1863,7 @@ def extract_table_signatures(docling_doc, page_height=None):
             continue
         if df.empty:
             continue
-        cols = [str(c).strip() for c in df.columns]
+        cols = _repair_merged_date_headers([str(c).strip() for c in df.columns])
         row_labels = [str(r or "").strip() for r in df.iloc[:, 0].tolist()]
         rows = [[str(cell or "").strip() for cell in row] for row in df.values.tolist()]
 
@@ -1095,11 +1906,172 @@ def extract_table_signatures(docling_doc, page_height=None):
     return sigs, tables_data
 
 
+def assess_structural_completeness(
+    md_text: str,
+    tables_data: list | None = None,
+    visual_diagram_metadata: dict | None = None,
+    drawing_count: int = 0,
+    visual_reconstructions: list | None = None,
+    questionable_cells: list | None = None,
+    flagged_values: list | None = None,
+    not_verifiable: list | None = None,
+) -> dict:
+    """Evidence-based check for collapsed matrices, missing visual/legend mappings, and OCR uncertainty."""
+    md_str = str(md_text or "")
+    tables = list(tables_data or [])
+    vdm = dict(visual_diagram_metadata or {})
+    recons = list(visual_reconstructions or [])
+
+    warnings: list[str] = []
+    collapsed_tables = 0
+    for tbl in tables:
+        hdrs = tbl.get("headers") or []
+        rows = tbl.get("rows") or []
+        if len(hdrs) <= 1 and len(rows) <= 1 and rows:
+            cell_txt = " ".join(str(c) for c in (rows[0] if isinstance(rows[0], list) else [rows[0]]))
+            if cell_txt.count("\n") >= 4 or len(cell_txt.strip()) >= 120:
+                collapsed_tables += 1
+    if collapsed_tables:
+        warnings.append(f"Collapsed/unstructured table matrix detected ({collapsed_tables} table(s) in 1x1 cell).")
+
+    low_md = md_str.lower()
+    has_legend_or_matrix_cues = bool(
+        re.search(r"\b(?:key|legend|colour|color|category)\b", low_md)
+        and re.search(r"\b20\d{2}\b", low_md)
+    )
+    has_img_placeholder = "<!-- image -->" in md_str
+    has_visual_recon = bool(recons)
+
+    if (collapsed_tables and drawing_count >= 100 and not has_visual_recon) or (
+        has_legend_or_matrix_cues and drawing_count >= 150 and not tables and not has_visual_recon
+    ):
+        warnings.append("Visual colour-legend or matrix relationships not reconstructed.")
+
+    if has_img_placeholder and not has_visual_recon:
+        warnings.append("Embedded image/infographic placeholder present without visual reconstruction.")
+
+    # Check if visual reconstructions have detached elements, empty output, or uncertain_items
+    recon_has_uncertainty = False
+    recon_recovered_matrix = False
+    for vr in recons:
+        els = vr.get("visual_elements") or vr.get("elements") or []
+        vtbls = vr.get("tables") or []
+        u_items = vr.get("uncertain_items") or []
+        if u_items:
+            recon_has_uncertainty = True
+            warnings.append(f"Visual reconstruction reported {len(u_items)} uncertain item(s).")
+        if not els and not vtbls:
+            recon_has_uncertainty = True
+            warnings.append("Visual reconstruction returned 0 visual elements and 0 tables.")
+        has_series_links = any(
+            isinstance(r, dict) and r.get("relationship_type") == "legend_to_series"
+            for r in (vr.get("relationships") or [])
+        )
+        has_structured_vtbl = any(len(t.get("headers") or []) > 1 or len(t.get("rows") or []) > 1 for t in vtbls)
+        if (has_structured_vtbl and (not collapsed_tables or has_series_links)) or (len(els) >= 3 and (vr.get("relationships") or [])):
+            recon_recovered_matrix = True
+        detached = sum(1 for el in els if isinstance(el, dict) and not el.get("text_or_label") and not el.get("exact_text") and el.get("value") is None and el.get("numerical_value") is None)
+        if els and detached == len(els):
+            warnings.append("Visual reconstruction elements lack label/value bindings.")
+
+    has_ocr_issues = bool(questionable_cells or flagged_values or not_verifiable)
+    if not md_str.strip() and not tables and not recons:
+        status = "FAILED"
+    elif collapsed_tables and not recon_recovered_matrix:
+        status = "NEEDS_REVIEW"
+    elif has_ocr_issues or recon_has_uncertainty:
+        status = "NEEDS_REVIEW"
+    elif (warnings and not (collapsed_tables and recon_recovered_matrix and len(warnings) == 1)) or vdm.get("uncertain_visual_flags") or vdm.get("chart_values_status"):
+        status = "PARTIAL"
+    else:
+        status = "COMPLETE"
+
+    return {
+        "status": status,
+        "structural_warnings": warnings,
+        "collapsed_tables": collapsed_tables,
+        "has_ocr_issues": has_ocr_issues,
+    }
+
+
+def order_two_column_ocr_blocks(items: list[dict], page_width: float) -> list[dict]:
+    """Order 2D OCR items into left-column then right-column when a vertical gutter separates them."""
+    if not items or page_width <= 0:
+        return list(items or [])
+    mid_x = float(page_width) * 0.5
+    left_items = [it for it in items if float((it.get("bbox") or [0, 0, 0, 0])[2]) <= mid_x + page_width * 0.04]
+    right_items = [it for it in items if float((it.get("bbox") or [0, 0, 0, 0])[0]) >= mid_x - page_width * 0.04]
+    spanning = [it for it in items if it not in left_items and it not in right_items]
+    if len(left_items) >= 3 and len(right_items) >= 3:
+        spanning.sort(key=lambda it: (float((it.get("bbox") or [0, 0, 0, 0])[1]), float((it.get("bbox") or [0, 0, 0, 0])[0])))
+        left_items.sort(key=lambda it: (float((it.get("bbox") or [0, 0, 0, 0])[1]), float((it.get("bbox") or [0, 0, 0, 0])[0])))
+        right_items.sort(key=lambda it: (float((it.get("bbox") or [0, 0, 0, 0])[1]), float((it.get("bbox") or [0, 0, 0, 0])[0])))
+        return spanning + left_items + right_items
+    return sorted(items, key=lambda it: (float((it.get("bbox") or [0, 0, 0, 0])[1]), float((it.get("bbox") or [0, 0, 0, 0])[0])))
+
+
+def pair_spatial_label_values(items: list[dict], max_dx: float = 220.0, max_dy: float = 95.0) -> list[dict]:
+    """Pair detached OCR label and numeric/currency value boxes using 2D Euclidean proximity."""
+    import re
+    val_pat = re.compile(r"^\s*[£$€]?\s*-?\d[\d,]*(?:\.\d+)?\s*(?:%|bn|m|k|million|billion)?\s*$", re.IGNORECASE)
+    labels = []
+    values = []
+    for it in (items or []):
+        txt = str(it.get("text") or "").strip()
+        bbox = it.get("bbox")
+        if not txt or not bbox or len(bbox) != 4:
+            continue
+        cx = (float(bbox[0]) + float(bbox[2])) * 0.5
+        cy = (float(bbox[1]) + float(bbox[3])) * 0.5
+        entry = {"text": txt, "bbox": bbox, "cx": cx, "cy": cy}
+        if val_pat.match(txt):
+            values.append(entry)
+        elif re.search(r"[A-Za-z]{2,}", txt):
+            labels.append(entry)
+
+    pairs = []
+    used_vals = set()
+    for lbl in labels:
+        best_idx = None
+        best_dist = 1e9
+        for vi, val in enumerate(values):
+            if vi in used_vals:
+                continue
+            dx = abs(lbl["cx"] - val["cx"])
+            dy = abs(lbl["cy"] - val["cy"])
+            if dx <= max_dx and dy <= max_dy:
+                dist = (dx * dx + dy * dy) ** 0.5
+                if dist < best_dist:
+                    best_dist = dist
+                    best_idx = vi
+        if best_idx is not None:
+            used_vals.add(best_idx)
+            v = values[best_idx]
+            pairs.append({
+                "label": lbl["text"],
+                "value": v["text"],
+                "label_bbox": lbl["bbox"],
+                "value_bbox": v["bbox"],
+                "relationship": "label_for_value",
+            })
+    return pairs
+
+
 def reconstruct_cross_page_tables(page_results):
     """
     Detect consecutive pages whose extracted tables share matching column headers,
-    linking them without duplicating rows.
+    linking them without duplicating rows while guarding against false positives.
     """
+    import re
+
+    def _is_generic_col(col_name: str) -> bool:
+        c = re.sub(r"\s+", " ", str(col_name or "").strip().lower())
+        if not c or c in ("-", "—", "–"):
+            return True
+        if re.match(r"^(col(?:umn)?(?:[_\s]*\d+)?|unnamed(?::\s*\d+)?)$", c):
+            return True
+        return False
+
     links = []
     for i in range(len(page_results) - 1):
         p_curr = page_results[i]
@@ -1111,21 +2083,46 @@ def reconstruct_cross_page_tables(page_results):
         if not sigs_curr or not sigs_next:
             continue
 
-        cols_curr = sigs_curr[-1]["columns"]
-        cols_next = sigs_next[0]["columns"]
+        sig_a = sigs_curr[-1]
+        sig_b = sigs_next[0]
+        cols_curr = sig_a.get("columns") or []
+        cols_next = sig_b.get("columns") or []
         if len(cols_curr) >= 3 and len(cols_curr) == len(cols_next):
-            # Normalize footnote digits at end of header names for matching
-            import re
-            norm_curr = [re.sub(r"\d+$", "", c) for c in cols_curr]
-            norm_next = [re.sub(r"\d+$", "", c) for c in cols_next]
-            if norm_curr == norm_next:
+            # Normalize 1-2 digit footnote markers at end of header names without stripping 4-digit years
+            norm_curr = [re.sub(r"(?<!\d)\d{1,2}$", "", str(c or "").strip()) for c in cols_curr]
+            norm_next = [re.sub(r"(?<!\d)\d{1,2}$", "", str(c or "").strip()) for c in cols_next]
+            meaningful = [c for c in norm_curr if not _is_generic_col(c)]
+            if len(meaningful) < 2:
+                continue
+
+            title_a = re.sub(r"\s+", " ", str(sig_a.get("table_title") or "").strip().lower())
+            title_b = re.sub(r"\s+", " ", str(sig_b.get("table_title") or "").strip().lower())
+            if title_a and title_b and title_a != title_b:
+                if "continued" not in title_b and "cont'd" not in title_b:
+                    _generic_t = {"table", "continued", "cont'd", "note", "in", "£m", "£000", "£000s", "£bn", "as", "at", "the", "of", "for", "and", "to"}
+                    toks_a = {t for t in re.findall(r"[a-z0-9]+", title_a) if t not in _generic_t and len(t) > 1}
+                    toks_b = {t for t in re.findall(r"[a-z0-9]+", title_b) if t not in _generic_t and len(t) > 1}
+                    if not (toks_a and toks_b and (toks_a & toks_b)):
+                        continue
+
+            header_match = (norm_curr == norm_next)
+            if not header_match:
+                flat_a = set(re.findall(r"[a-z0-9£$€%]+", " ".join(norm_curr).lower()))
+                flat_b = set(re.findall(r"[a-z0-9£$€%]+", " ".join(norm_next).lower()))
+                if flat_a and flat_b:
+                    jacc = len(flat_a & flat_b) / len(flat_a | flat_b)
+                    header_match = jacc >= 0.85
+
+            if header_match:
                 links.append(
                     {
                         "from_page": p_curr["page_number"],
                         "to_page": p_next["page_number"],
+                        "from_table_index": sig_a.get("table_index", len(sigs_curr) - 1),
+                        "to_table_index": sig_b.get("table_index", 0),
                         "shared_columns": cols_curr,
-                        "from_rows": sigs_curr[-1]["row_count"],
-                        "to_rows": sigs_next[0]["row_count"],
+                        "from_rows": sig_a.get("row_count", 0),
+                        "to_rows": sig_b.get("row_count", 0),
                         "duplicated_rows_detected": 0,
                         "continuity_verified": True,
                     }
@@ -1744,74 +2741,6 @@ def reconstruct_visual_relationships(page_json_path, rendered_dir=None, output_d
     return sidecar
 
 
-def run_stage8a_tests(page_numbers=(7, 15, 48, 50, 100, 108)):
-    """Test Stage 8A visual relationship reconstruction and determinism without re-running OCR."""
-    import psutil
-
-    t0 = time.perf_counter()
-    project_dir = Path(__file__).resolve().parent
-    ext_dir = (project_dir / "data" / "extracted_pages").resolve()
-    rendered_dir = (project_dir / "data" / "rendered_pages").resolve()
-    out_dir = (project_dir / "data" / "visual_reconstructions").resolve()
-    proc = psutil.Process()
-
-    print("=" * 60)
-    print("STAGE 8A: VISUAL RELATIONSHIP RECONSTRUCTION TEST")
-    print("=" * 60)
-    print("Current working dir:", Path.cwd())
-    print("Project directory:  ", project_dir)
-    print("Target pages:       ", list(page_numbers))
-
-    src_hashes_before = {
-        p: calculate_sha256(ext_dir / f"page_{p:03d}.json") for p in page_numbers
-    }
-
-    # Run 1 and Run 2 to verify deterministic output
-    run1 = [
-        reconstruct_visual_relationships(ext_dir / f"page_{p:03d}.json", rendered_dir, out_dir)
-        for p in page_numbers
-    ]
-    run2 = [
-        reconstruct_visual_relationships(ext_dir / f"page_{p:03d}.json", rendered_dir, out_dir)
-        for p in page_numbers
-    ]
-
-    deterministic = True
-    for r1, r2 in zip(run1, run2):
-        c1 = {k: v for k, v in r1.items() if k != "reconstructed_at"}
-        c2 = {k: v for k, v in r2.items() if k != "reconstructed_at"}
-        if c1 != c2:
-            deterministic = False
-
-    src_unchanged = all(
-        calculate_sha256(ext_dir / f"page_{p:03d}.json") == src_hashes_before[p]
-        for p in page_numbers
-    )
-    all_accounted = all(
-        r["summary"]["assigned_items"] + r["summary"]["unassigned_items"] == r["summary"]["total_original_items"]
-        for r in run2
-    )
-
-    elapsed = round(time.perf_counter() - t0, 3)
-    rss_mb = round(proc.memory_info().rss / (1024 * 1024), 2)
-
-    print("\n--- STAGE 8A SUMMARY ---")
-    print("Deterministic across 2 runs:", deterministic)
-    print("All visual items accounted: ", all_accounted)
-    print("Source JSONs unchanged:     ", src_unchanged)
-    print("Elapsed (2 runs total):     ", elapsed, "s | RSS:", rss_mb, "MB")
-
-    print("\n--- PER-PAGE RECONSTRUCTION RESULTS ---")
-    for r in run2:
-        s = r["summary"]
-        print(
-            f"Page {r['page_number']:>3}: items={s['assigned_items']}/{s['total_original_items']} "
-            f"regions={s['regions_count']} kpis={s['kpi_relationships_count']} "
-            f"legends={s['legend_mappings_count']} edges={s['connector_edges_count']} "
-            f"unassigned={s['unassigned_items']} orig_flags={len(r['original_uncertainty_flags'])}"
-        )
-
-
 def extract_pages_with_docling(
     page_numbers,
     rendered_dir=None,
@@ -1890,8 +2819,8 @@ def extract_pages_with_docling(
                         cached["resumed_from_existing"] = True
                         results_by_page[page_num] = cached
                         continue
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f"Warning: failed to load cached Docling page {page_num} ({type(exc).__name__}); re-extracting.")
             pages_to_process.append(page_num)
     else:
         pages_to_process = unique_pages
@@ -2000,15 +2929,63 @@ def extract_pages_with_docling(
                 if "<!-- image -->" in md_text or len(md_text.strip()) < 150:
                     visual_rec = recover_infographic_text(working_img, rapid_ocr)
                     if visual_rec["items"]:
+                        ordered_vis = order_two_column_ocr_blocks(visual_rec["items"], float(_page_w or 0))
+                        spatial_pairs = pair_spatial_label_values(ordered_vis)
                         page_entry["infographic_recovery_used"] = True
                         page_entry["recovered_visual_blocks"] = len(visual_rec["grouped_blocks"])
                         page_entry["vertical_tokens_reocr"] = visual_rec.get("vertical_tokens_reocr", 0)
-                        page_entry["visual_items"] = visual_rec["items"]
+                        page_entry["visual_items"] = ordered_vis
+                        page_entry["spatial_label_value_pairs"] = spatial_pairs
                         visual_meta = extract_visual_diagram_metadata(working_img, visual_rec)
                         page_entry["visual_diagram_metadata"] = visual_meta
                         md_text = f"{md_text.strip()}\n\n{visual_rec['markdown']}".strip()
 
                 sigs, tables_data = extract_table_signatures(doc, page_height=_page_h)
+                has_collapsed = any(
+                    len(t.get("headers") or []) <= 1
+                    and len(t.get("rows") or []) == 1
+                    and len((t.get("rows") or [[]])[0]) == 1
+                    and len(str(((t.get("rows") or [[""]])[0][0] or ""))) > 100
+                    for t in tables_data
+                )
+                if has_collapsed and working_img.is_file():
+                    try:
+                        import matrix_geometry
+                        grid_recon = matrix_geometry.reconstruct_collapsed_grid_tables(
+                            working_img, ocr_engine=None, page_number=page_num
+                        )
+                        if grid_recon and grid_recon.get("tables"):
+                            rebuilt_tables = []
+                            rebuilt_sigs = []
+                            for rt in grid_recon["tables"]:
+                                t_dict = _build_table_dict(
+                                    table_index=rt["table_index"],
+                                    headers=rt["headers"],
+                                    rows=rt["rows"],
+                                    title=rt.get("table_title"),
+                                    unit_hint=_infer_unit_hint(rt.get("table_title")) or _infer_unit_hint(" ".join(str(h) for h in rt["headers"])),
+                                )
+                                t_dict["table_title"] = rt.get("table_title")
+                                t_dict["source_page"] = page_num
+                                if rt.get("bbox") is not None:
+                                    t_dict["bbox"] = rt.get("bbox")
+                                for extra_k in ("timeline_years", "timeline_group_header", "reconstruction_method"):
+                                    if rt.get(extra_k) is not None:
+                                        t_dict[extra_k] = rt[extra_k]
+                                rebuilt_tables.append(t_dict)
+                                rebuilt_sigs.append({
+                                    "table_index": rt["table_index"],
+                                    "headers": rt["headers"],
+                                    "row_count": len(rt["rows"]),
+                                    "col_count": len(rt["headers"]),
+                                    "top_row_preview": rt["rows"][0] if rt["rows"] else [],
+                                })
+                            tables_data = rebuilt_tables
+                            sigs = rebuilt_sigs
+                            if grid_recon.get("timeline"):
+                                page_entry["reconstructed_timeline"] = grid_recon["timeline"]
+                    except Exception as grid_exc:
+                        print(f"Warning: collapsed grid table reconstruction skipped on page {page_num}: {grid_exc}")
                 page_entry["table_signatures"] = sigs
                 page_entry["tables_data"] = tables_data
                 verif = verify_table_financial_numbers(doc)
@@ -2023,24 +3000,22 @@ def extract_pages_with_docling(
                 rss_now = round(process.memory_info().rss / (1024 * 1024), 2)
                 peak_rss_mb = max(peak_rss_mb, rss_now)
 
-                has_review_issues = bool(
-                    verif["genuine_failures"]
-                    or verif["questionable_cells"]
-                    or verif["not_verifiable"]
+                comp_check = assess_structural_completeness(
+                    md_text,
+                    tables_data=tables_data,
+                    visual_diagram_metadata=visual_meta,
+                    drawing_count=0,
+                    visual_reconstructions=None,
+                    questionable_cells=verif["questionable_cells"],
+                    flagged_values=verif["genuine_failures"],
+                    not_verifiable=verif["not_verifiable"],
                 )
-                has_visual_uncertainty = bool(
-                    visual_meta.get("uncertain_visual_flags")
-                    or visual_meta.get("chart_values_status")
-                    or ("<!-- image -->" in md_text and not page_entry["infographic_recovery_used"])
-                )
-
+                page_entry["structural_warnings"] = comp_check["structural_warnings"]
                 if len(md_text.strip()) == 0:
                     page_entry["status"] = "FAILED"
                     page_entry["error"] = "Zero text extracted from non-blank page."
-                elif has_review_issues:
-                    page_entry["status"] = "NEEDS_REVIEW"
-                elif has_visual_uncertainty:
-                    page_entry["status"] = "PARTIAL"
+                elif comp_check["status"] in ("NEEDS_REVIEW", "PARTIAL"):
+                    page_entry["status"] = comp_check["status"]
                 else:
                     page_entry["status"] = "COMPLETE"
 
@@ -2093,65 +3068,6 @@ def extract_pages_with_docling(
     atomic_write_json(resolved_report, report)
 
     return report
-
-
-def run_stage6_safety_tests():
-    """Verify atomic JSON writes, per-page provenance, sidecar convention, and 1-53 integrity."""
-    import tempfile
-
-    project_dir = Path(__file__).resolve().parent
-    input_pdf = (project_dir / "data" / "Financial.pdf").resolve()
-    rendered_dir = (project_dir / "data" / "rendered_pages").resolve()
-    manifest_file = rendered_dir / "manifest.json"
-    profile_file = (project_dir / "data" / "pdf_profile_report.json").resolve()
-    audit_file = (project_dir / "data" / "stage6_preflight_audit_1_53.json").resolve()
-    ext_dir = (project_dir / "data" / "extracted_pages").resolve()
-
-    print("=" * 60)
-    print("STAGE 6: EXTRACTION SAFETY & PROVENANCE TESTS")
-    print("=" * 60)
-    print("Current working dir:", Path.cwd())
-    print("Project directory:  ", project_dir)
-
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        tmp_path = Path(tmp_dir)
-
-        # 1. Test atomic_write_json
-        atomic_target = tmp_path / "atomic_test.json"
-        atomic_write_json(atomic_target, {"ok": True, "value": 123})
-        loaded = json.loads(atomic_target.read_text(encoding="utf-8"))
-        tmp_leftover = atomic_target.with_name(f"{atomic_target.name}.tmp").exists()
-        print("\n[Test 1] Atomic JSON Write:", loaded == {"ok": True, "value": 123}, "| leftover .tmp:", tmp_leftover)
-
-        # 2. Test newly generated extraction into temp dir (without touching pages 1-53)
-        test_out = tmp_path / "test_extracted"
-        test_rep = tmp_path / "test_report.json"
-        rep = extract_pages_with_docling(
-            [1], rendered_dir=rendered_dir, output_dir=test_out, report_path=test_rep, resume=False
-        )
-        p1_json = json.loads((test_out / "page_001.json").read_text(encoding="utf-8"))
-        has_prov = all(k in p1_json for k in ("extracted_at", "engine_versions", "extraction_method", "vision_sidecar_path"))
-        sidecar_ok = Path(p1_json.get("vision_sidecar_path", "")).name == "page_001_vision.json"
-        print("[Test 2] New Page Provenance:", has_prov)
-        print("  extracted_at:     ", p1_json.get("extracted_at"))
-        print("  engine_versions:  ", p1_json.get("engine_versions"))
-        print("  extraction_method:", p1_json.get("extraction_method"))
-        print("  vision_sidecar:   ", p1_json.get("vision_sidecar_path"), "| valid_name:", sidecar_ok)
-
-    # 3. Verify pages 1-53 SHA-256 hashes unchanged
-    audit_data = json.loads(audit_file.read_text(encoding="utf-8"))
-    hash_mismatches = []
-    for entry in audit_data["pages"]:
-        jf = ext_dir / entry["filename"]
-        if not jf.is_file() or calculate_sha256(jf) != entry["sha256"]:
-            hash_mismatches.append(entry["filename"])
-    print("\n[Test 3] Pages 1-53 SHA-256 unchanged:", len(hash_mismatches) == 0, "| mismatches:", hash_mismatches)
-
-    # 4. Verify original PDF, rendered PNGs, manifest, profile unchanged
-    pdf_sha = calculate_sha256(input_pdf)
-    png_count = len(list(rendered_dir.glob("page_*.png")))
-    print("[Test 4] Original PDF SHA-256 unchanged:", pdf_sha == audit_data["financial_pdf_sha256"])
-    print("         Rendered PNGs:", png_count, "| manifest:", manifest_file.is_file(), "| profile:", profile_file.is_file())
 
 
 def _parse_markdown_blocks(raw_markdown):
@@ -2399,6 +3315,60 @@ def consolidate_canonical_dataset(
         else:
             table_policy = "no_tables"
 
+        import diagram_extractor
+        if pg_vision and canon_img_path and Path(canon_img_path).is_file():
+            needs_diag_reconcile = any(
+                "infographic" in str(vr.get("expected_kind") or "").lower()
+                or "timeline" in str(vr.get("expected_kind") or "").lower()
+                or any(
+                    el.get("element_type") == "icon_or_decoration" and el.get("bounding_box") is None
+                    for el in (vr.get("visual_elements") or [])
+                )
+                for vr in pg_vision
+            )
+            if needs_diag_reconcile:
+                diag_res = diagram_extractor.analyze_diagram_image(
+                    canon_img_path,
+                    ocr_items=src_data.get("visual_items") or [],
+                    pdf_page_position=pg,
+                )
+                if diag_res and not diag_res.get("error"):
+                    for vr in pg_vision:
+                        reconcile_visual_reconstruction_with_diagram_geometry(
+                            vr,
+                            diag_res,
+                            page_width=img_dims.get("width"),
+                            page_height=img_dims.get("height"),
+                        )
+                    if isinstance(vis_meta, dict) and diag_res.get("timeline_structure"):
+                        vis_meta["timeline_structure"] = diag_res["timeline_structure"]
+                        vis_meta["diagram_type"] = "timeline_infographic"
+
+        vision_els = [el for vr in pg_vision for el in (vr.get("visual_elements") or [])]
+        page_refs = diagram_extractor.extract_page_references(
+            pg,
+            ocr_items=src_data.get("visual_items") or [],
+            visual_elements=vision_els,
+            raw_text=raw_md,
+            page_width=img_dims.get("width"),
+            page_height=img_dims.get("height"),
+        )
+        for vr in pg_vision:
+            reconcile_kpi_infographic_reconstruction(
+                vr,
+                page_number=pg,
+                page_references=page_refs,
+                page_width=img_dims.get("width"),
+                page_height=img_dims.get("height"),
+            )
+            reconcile_multicolumn_and_table_visual_reconstruction(
+                vr,
+                page_record={"content": {"ocr_extracted_markdown": raw_md, "local_visual_items": src_data.get("visual_items") or []}},
+                page_references=page_refs,
+                page_width=img_dims.get("width"),
+                page_height=img_dims.get("height"),
+            )
+
         record = {
             "schema_version": "canonical_page_v1",
             "document_id": doc_id,
@@ -2407,6 +3377,7 @@ def consolidate_canonical_dataset(
             "total_document_pages": total_pages,
             "page_id": f"{doc_id}_p{pg:03d}",
             "physical_page_number": pg,
+            "page_references": page_refs,
             "source_selection": {
                 "source_stage": source_stage,
                 "source_json_path": str(src_json_path),
@@ -2694,10 +3665,16 @@ def _normalize_cell_value(value):
 
 
 def _infer_unit_hint(text):
-    """Look for a simple unit notation such as ($000), (£m), (%), or USD in a title/text."""
+    """Look for a generic unit notation such as ($000), (£m), (€bn), (%), (FTE), or USD/EUR/JPY in a title/text."""
     if not text:
         return None
-    m = re.search(r"(\([^)]*(?:£|\$|€|%|000|bn|mn|m|usd|gbp|eur)[^)]*\)|£m|£bn|\$m|\$bn)", str(text), re.IGNORECASE)
+    m = re.search(
+        r"(\([^)]*(?:£|\$|€|¥|%|000'?s?|bn|mn|m|k|usd|gbp|eur|jpy|chf|cad|aud|inr|fte|hours?|days?)[^)]*\)"
+        r"|(?:£|\$|€|¥)\s*(?:bn|mn|m|k|000'?s?)\b"
+        r"|\b(?:usd|gbp|eur|jpy|chf|cad|aud|inr)\s*(?:bn|mn|m|k|000'?s?|millions?|billions?|thousands?)?\b)",
+        str(text),
+        re.IGNORECASE,
+    )
     return m.group(0).strip() if m else None
 
 
@@ -3689,6 +4666,7 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(description="Adaptive batch PDF extraction")
+    parser.add_argument("--pdf", default=None, help="Path to input PDF file for batch extraction")
     parser.add_argument("--start", type=int, default=1, help="First physical page (1-based)")
     parser.add_argument("--end", type=int, default=10, help="Last physical page (inclusive)")
     parser.add_argument("--output-dir", default="data/extracted_pages", help="Output folder")
@@ -3751,15 +4729,24 @@ if __name__ == "__main__":
         raise SystemExit(0 if val["overall_pass"] else 1)
 
     if args.test_visual_recon:
+        from tests.stage_validators import run_stage8a_tests
+
         run_stage8a_tests()
         raise SystemExit(0)
 
     if args.test_safety:
+        from tests.stage_validators import run_stage6_safety_tests
+
         run_stage6_safety_tests()
         raise SystemExit(0)
 
     project_dir = Path(__file__).resolve().parent
-    input_pdf = (project_dir / "data" / "Financial.pdf").resolve()
+    pdf_arg = getattr(args, "pdf", None)
+    if not pdf_arg or not str(pdf_arg).strip():
+        raise SystemExit("Please pass --pdf <path-to-pdf> for batch extraction.")
+    input_pdf = Path(pdf_arg).resolve()
+    if not input_pdf.is_file():
+        raise SystemExit(f"PDF file not found: {input_pdf}")
     rendered_dir = (project_dir / "data" / "rendered_pages").resolve()
     manifest_file = rendered_dir / "manifest.json"
     profile_file = (project_dir / "data" / "pdf_profile_report.json").resolve()

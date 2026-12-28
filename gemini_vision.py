@@ -33,8 +33,8 @@ DEFAULT_TEST_OUTPUT_DIR = (
 
 MODEL_NAME = "gemini-2.5-flash"
 PROMPT_VERSION = "stage8b_v1"
-MAX_RETRY_ATTEMPTS = 3
-BASE_BACKOFF_SECONDS = 1.5
+MAX_RETRY_ATTEMPTS = 4
+BASE_BACKOFF_SECONDS = 2.0
 
 CREDENTIAL_ENV_VARS = [
     ("KEY_1", "GEMINI_API_KEY_1"),
@@ -170,27 +170,34 @@ Mandatory extraction coverage:
 - Tables: headers, merged/multi-level headers, rows, columns, cell values, negative values/parentheses, units, and table footnotes.
 - Charts: titles, x/y axes and labels, ticks, legends, series, printed data values, and legend-to-series relationships.
 - Infographics and KPI cards: exact association between each label, numerical value, unit, and period/context.
-- Flowcharts and diagrams: nodes, labels, connectors/arrows, hierarchy, and direction of flow.
+- Flowcharts and diagrams: distinguish `diagram_boundary`, `section_container`, `section_banner`, `text_box`, `shape`, `connector_line`, `arrow`, `junction`, `label`, `annotation`, `page_footer`, and `page_number_badge` (do NOT label every element as `flowchart_node`). Never merge visually distinct boxes that share identical text; assign each a unique `element_id`.
+- Icons and visual badges: emit `icon_or_decoration` elements for distinct visual icons/badges inside panels or event boxes, describing ONLY their visible shapes, colours, and printed symbols without inventing unprinted category names, and link each icon to its containing panel/event via `belongs_to_panel`.
 - Preserve original reading order, hierarchy, exact reporting periods, signs, currencies, units, and numerical values.
 
 Strict quality rules:
 1. Do NOT invent missing values, labels, or connections.
-2. Do NOT guess relationships based only on proximity or color similarity.
-3. Do NOT infer chart bar/slice values from visual height or size unless an exact printed value or reliably calibrated scale is visible.
-4. Preserve negative signs, parentheses for negatives, percentages, currencies, and units exactly as printed.
-5. Use null for any field that is not visible or cannot be reliably established.
-6. Provide bounding_box as [y_min, x_min, y_max, x_max] normalized 0-1000 ONLY when reliably identifiable; otherwise use null.
-7. Explicitly mark unreadable or ambiguous information in uncertainty and uncertain_items.
+2. Do NOT guess relationships based only on proximity, vertical stacking, or color similarity. NEVER infer `parent_to_child` merely because one box appears above another; an actual visible connector line must support the connection.
+3. If a connector line passes behind or through a section banner to reach a box in another section, trace it to its true destination box—do NOT terminate the connection at the section banner.
+4. If a connector endpoint or relationship cannot be confidently determined, preserve the connector and mark `unresolved_endpoints` / `relationship_type: "uncertain"` instead of inventing a connection.
+5. Do NOT infer chart bar/slice values from visual height or size unless an exact printed value or reliably calibrated scale is visible.
+6. Preserve negative signs, parentheses for negatives, percentages, currencies, and units exactly as printed.
+7. Use null for any field that is not visible or cannot be reliably established.
+8. Provide bounding_box as [y_min, x_min, y_max, x_max] normalized 0-1000 ONLY when reliably identifiable; otherwise use null.
+9. Explicitly mark unreadable or ambiguous information in uncertainty and uncertain_items.
+10. For timelines/flowcharts/infographics: capture EVERY period marker from top to bottom (including the topmost/first period and its left/right events), keep left vs right column positions separate, and emit `arrow_to` / `belongs_to_panel` relationships for EVERY period marker to its associated event boxes and between consecutive period markers (not just the first period). Whenever visible icons, badges, or category symbols appear inside event boxes or panels, emit standalone `icon_or_decoration` elements describing ONLY their visible appearance (shapes, colours, printed symbols) in `description_or_label` without inventing unprinted category meanings, and link each icon to its containing event/panel with a `belongs_to_panel` relationship.
+11. For colour-coded matrices or year-span bar tables: extract every legend item with its observed colour, and for each row/bar emit a legend_to_series relationship or element specifying row label, observed colour, legend category, and start_year–end_year when visually verifiable (otherwise mark uncertain).
 
 Return JSON matching this structure:
 {{
   "page_number": {page_number},
-  "page_layout_type": "string describing layout type (e.g. kpi_infographic, bar_chart, bubble_diagram, donut_charts, flowchart, financial_table, mixed)",
+  "printed_page_number": "exact printed page number visible on the page (e.g. '75' or 'iv') or null",
+  "page_layout_type": "string describing layout type (e.g. kpi_infographic, bar_chart, bubble_diagram, donut_charts, flowchart, diagram, financial_table, mixed)",
   "visual_elements": [
     {{
       "element_id": "unique string e.g. el_01",
-      "element_type": "heading | paragraph | kpi_card | table | table_cell | chart_title | axis_label | legend_item | data_value | chart_series | bubble_node | flowchart_node | explanatory_text | footnote | icon_or_decoration | other",
+      "element_type": "heading | subheading | section_banner | section_container | diagram_boundary | text_box | shape | connector_line | arrow | junction | label | annotation | paragraph | kpi_card | table | table_cell | chart_title | axis_label | legend_item | data_value | chart_series | bubble_node | flowchart_node | explanatory_text | footnote | page_footer | page_number_badge | icon_or_decoration | other",
       "reading_order": 1,
+      "container_id": "element_id of containing section/container or null",
       "exact_text": "exact visible text or null",
       "numerical_value": "number or string preserving sign/format, or null",
       "unit_or_currency": "string or null",
@@ -198,9 +205,26 @@ Return JSON matching this structure:
       "period_or_context": "string or null",
       "spatial_relationship": "string describing position/panel/hierarchy",
       "bounding_box": [0, 0, 100, 100],
+      "visual_properties": {{"background_color": "string or null", "border_color": "string or null", "shape": "string or null"}},
       "evidence": "brief visual evidence from the image",
       "confidence": "high | medium | low",
       "uncertainty": "string describing any ambiguity, or null"
+    }}
+  ],
+  "connectors": [
+    {{
+      "connector_id": "conn_01",
+      "source_element_id": "element_id or null",
+      "target_element_id": "element_id or list of element_ids or null",
+      "connector_type": "vertical_line | horizontal_line | orthogonal_line | arrow | shared_bus_junction | other",
+      "direction": "source_to_target | bidirectional | undirected | uncertain",
+      "start_point": [0, 0],
+      "end_point": [0, 0],
+      "waypoints": [[0, 0]],
+      "junction_points": [[0, 0]],
+      "arrowhead_info": "string or null",
+      "unresolved_endpoints": [],
+      "confidence": "high | medium | low"
     }}
   ],
   "tables": [
@@ -218,10 +242,11 @@ Return JSON matching this structure:
   ],
   "relationships": [
     {{
+      "connector_id": "conn_01 or null",
       "source_id": "element_id",
-      "target_id": "element_id",
-      "relationship_type": "label_for_value | legend_to_series | parent_to_child | arrow_to | belongs_to_panel | footnote_for | uncertain",
-      "direction": "source_to_target | bidirectional | none",
+      "target_id": "element_id or null",
+      "relationship_type": "label_for_value | legend_to_series | parent_to_child | connected_to | arrow_to | shared_junction_link | contains | aligned_with | belongs_to_panel | footnote_for | uncertain",
+      "direction": "source_to_target | bidirectional | undirected | none | uncertain",
       "evidence": "visual evidence supporting the link",
       "confidence": "high | medium | low",
       "uncertainty": "string or null"
@@ -233,24 +258,68 @@ Return JSON matching this structure:
 }}"""
 
 
+def build_matrix_extraction_prompt(page_number):
+    """Build a specialized prompt for colour-coded matrix / year-span bar tables."""
+    base_prompt = build_visual_extraction_prompt(page_number)
+    matrix_addendum = """
+
+SPECIAL INSTRUCTIONS FOR COLOUR-CODED MATRICES AND YEAR-SPAN BAR TABLES:
+- This region contains a colour-coded matrix or timeline/year-span bar chart table.
+- If the matrix is printed in landscape orientation rotated 90 degrees, read it in its upright orientation so row labels, year columns, legend categories, and bar endpoints align properly.
+- Step 1 (Legend): Create a `legend_item` element for EVERY colour key in the legend, recording its exact printed label in `exact_text` and its observed colour in `description_or_label` and `evidence`.
+- Step 2 (Grid & Rows): In `tables`, preserve the full column headers (including every year/period column across the top) and every row label.
+- Step 3 (Coloured Bars & Year Ranges): For EVERY row that displays one or more coloured horizontal bars/spans across the year columns:
+  * Create a `chart_series` element for each distinct coloured bar/segment in that row, setting `description_or_label` to "<Row Label> | <Legend Category> | <observed colour>", `period_or_context` to "<start_year>-<end_year>" (or exact column span), and `evidence` describing the visual bar start column, end column, and colour.
+  * Create a `legend_to_series` relationship with `source_id` = the matching `legend_item`'s `element_id` and `target_id` = that `chart_series`'s `element_id`, repeating the row label, colour, legend category, and start-end year span in `evidence`.
+- NEVER invent or guess a colour or year span if a bar boundary or shade is visually ambiguous; instead, set `confidence` to "low", explain the ambiguity in `uncertainty`, and add it to `uncertain_items`."""
+    return base_prompt + matrix_addendum
+
+
+def build_infographic_extraction_prompt(page_number):
+    """Build a specialized prompt for infographics and icon-annotated timelines."""
+    base_prompt = build_visual_extraction_prompt(page_number)
+    infographic_addendum = """
+
+SPECIAL INSTRUCTIONS FOR INFOGRAPHICS AND ICON-ANNOTATED TIMELINES:
+- Step 1 (Period Markers & Event Boxes): Extract every period/section marker and every event/KPI box (`flowchart_node` or `kpi_card`), preserving left vs right column separation, vertical order within each period, and emitting `arrow_to` relationships for EVERY period marker to its event boxes and between consecutive period markers. Verify each horizontal connector line against the period markers; if a connector or box straddles two period markers, set `confidence` to `"low"` and record the spatial ambiguity in `uncertainty` and `uncertain_items`.
+- Step 2 (Visible Icons & Badges): Inspect each event box or panel for small visual icons, badges, or category symbols. For EACH visible icon/badge inside an event box or panel:
+  * Emit a standalone `icon_or_decoration` element in `visual_elements`.
+  * Set `exact_text` to any symbol/character visibly printed inside the icon (or null if none).
+  * Set `description_or_label` to a concise factual description of the icon's visible appearance ONLY (shapes, colours, printed symbols) — NEVER invent unprinted category meanings or labels.
+  * Set `spatial_relationship` to the containing box/panel (e.g. "Inside left event box for April").
+  * Provide `bounding_box` as `[y_min, x_min, y_max, x_max]` in 0-1000 normalized coordinates whenever visible, rather than leaving it null.
+  * Emit a `belongs_to_panel` relationship with `source_id` = the `icon_or_decoration`'s `element_id` and `target_id` = the containing event/panel's `element_id`."""
+    return base_prompt + infographic_addendum
+
+
 def classify_api_error(exc):
     """Classify an API or network exception into a clear category and retryability."""
     msg = str(exc)
     upper_msg = msg.upper()
     exc_name = type(exc).__name__
 
-    # Extract retry-after / retryDelay hint if present in the message
+    # Extract retry-after / retryDelay hint from response headers or exception message
     retry_delay = None
-    delay_match = re.search(
-        r"(?:retry[_\s-]?after|retryDelay['\":\s]+)(\d+(?:\.\d+)?)",
-        msg,
-        flags=re.IGNORECASE,
-    )
-    if delay_match:
-        try:
-            retry_delay = float(delay_match.group(1))
-        except ValueError:
-            retry_delay = None
+    resp_obj = getattr(exc, "response", None)
+    resp_headers = getattr(resp_obj, "headers", None) if resp_obj is not None else None
+    if isinstance(resp_headers, dict) or hasattr(resp_headers, "get"):
+        ra_hdr = resp_headers.get("Retry-After") or resp_headers.get("retry-after")
+        if ra_hdr is not None:
+            try:
+                retry_delay = float(str(ra_hdr).strip())
+            except ValueError:
+                retry_delay = None
+    if retry_delay is None:
+        delay_match = re.search(
+            r"(?:retry[_\s-]?after|retryDelay['\":\s]+)(\d+(?:\.\d+)?)",
+            msg,
+            flags=re.IGNORECASE,
+        )
+        if delay_match:
+            try:
+                retry_delay = float(delay_match.group(1))
+            except ValueError:
+                retry_delay = None
 
     # 429 / Quota errors: NEVER retry with key rotation; stop immediately
     if "429" in upper_msg or "RESOURCE_EXHAUSTED" in upper_msg or "QUOTA" in upper_msg:
@@ -338,6 +407,7 @@ def extract_visual_page(
     base_backoff_seconds=BASE_BACKOFF_SECONDS,
     generate_fn=None,
     sleep_fn=time.sleep,
+    layout_hint=None,
 ):
     """Extract structured visual elements and relationships from a rendered page PNG.
 
@@ -375,6 +445,7 @@ def extract_visual_page(
         "error_category": None,
         "attempts_made": 0,
         "retry_count": 0,
+        "attempt_history": [],
         "error_message": None,
         "raw_response_text": None,
         "parsed_result": None,
@@ -406,13 +477,19 @@ def extract_visual_page(
             atomic_write_json(base_record, out_path)
         return base_record
 
-    prompt = build_visual_extraction_prompt(page_number)
+    if layout_hint == "matrix":
+        prompt = build_matrix_extraction_prompt(page_number)
+    elif layout_hint in ("infographic", "timeline"):
+        prompt = build_infographic_extraction_prompt(page_number)
+    else:
+        prompt = build_visual_extraction_prompt(page_number)
     caller = generate_fn if generate_fn is not None else _default_generate_fn
 
     last_error_category = None
     last_error_message = None
 
     for attempt in range(1, max_attempts + 1):
+        attempt_started = datetime.now(timezone.utc).isoformat()
         base_record["attempts_made"] = attempt
         base_record["retry_count"] = max(0, attempt - 1)
         try:
@@ -439,6 +516,14 @@ def extract_visual_page(
             if not raw_text or not str(raw_text).strip():
                 base_record["error_category"] = "INVALID_JSON"
                 base_record["error_message"] = "Empty response text from Gemini API."
+                base_record["attempt_history"].append({
+                    "attempt": attempt,
+                    "started_at": attempt_started,
+                    "status": "FAILED",
+                    "error_category": "INVALID_JSON",
+                    "retryable": False,
+                    "wait_seconds": 0.0,
+                })
                 break
 
             try:
@@ -446,12 +531,28 @@ def extract_visual_page(
             except json.JSONDecodeError as json_err:
                 base_record["error_category"] = "INVALID_JSON"
                 base_record["error_message"] = f"JSON parse error: {json_err}"
+                base_record["attempt_history"].append({
+                    "attempt": attempt,
+                    "started_at": attempt_started,
+                    "status": "FAILED",
+                    "error_category": "INVALID_JSON",
+                    "retryable": False,
+                    "wait_seconds": 0.0,
+                })
                 break
 
             base_record["parsed_result"] = parsed
             base_record["response_status"] = "SUCCESS"
             base_record["error_category"] = None
             base_record["error_message"] = None
+            base_record["attempt_history"].append({
+                "attempt": attempt,
+                "started_at": attempt_started,
+                "status": "SUCCESS",
+                "error_category": None,
+                "retryable": False,
+                "wait_seconds": 0.0,
+            })
             break
 
         except Exception as exc:
@@ -461,16 +562,31 @@ def extract_visual_page(
             base_record["error_category"] = last_error_category
             base_record["error_message"] = last_error_message
 
+            will_retry = bool(retryable and attempt < max_attempts)
+            wait_seconds = 0.0
+            if will_retry:
+                # Exponential backoff with jitter, respecting API retry hints if larger
+                exp_delay = base_backoff_seconds * (2 ** (attempt - 1))
+                jitter = random.uniform(0.1, 0.8)
+                wait_seconds = exp_delay + jitter
+                if retry_hint is not None and retry_hint > wait_seconds:
+                    wait_seconds = min(retry_hint, 30.0)
+                else:
+                    wait_seconds = min(wait_seconds, 30.0)
+
+            base_record["attempt_history"].append({
+                "attempt": attempt,
+                "started_at": attempt_started,
+                "status": "FAILED",
+                "error_category": last_error_category,
+                "retryable": retryable,
+                "wait_seconds": round(wait_seconds, 3),
+            })
+
             # Never retry 429 quota errors or non-retryable errors, and never rotate keys
-            if not retryable or attempt >= max_attempts:
+            if not will_retry:
                 break
 
-            # Exponential backoff with jitter, respecting API retry hints if larger
-            exp_delay = base_backoff_seconds * (2 ** (attempt - 1))
-            jitter = random.uniform(0.1, 0.6)
-            wait_seconds = exp_delay + jitter
-            if retry_hint is not None and retry_hint > wait_seconds:
-                wait_seconds = min(retry_hint, 30.0)
             sleep_fn(wait_seconds)
 
     base_record["processing_time_seconds"] = round(
@@ -484,81 +600,91 @@ def extract_visual_page(
     return base_record
 
 
-def run_simulated_error_tests():
-    """Test 503 retry behavior and 429 stop-without-rotation using mocks (zero API calls)."""
-    print("--- Simulated Error-Handling Tests ---")
-    sample_img = DEFAULT_RENDERED_DIR / "page_007.png"
-    if not sample_img.exists():
-        print("FAIL: page_007.png not found for simulated test.")
-        return False
+def build_embedded_image_prompt(asset_id=None, pdf_page_position=None, printed_page_number=None):
+    """Build a concise, strictly factual prompt for describing an embedded PDF image asset."""
+    ctx_parts = []
+    if asset_id:
+        ctx_parts.append(f"asset_id={asset_id}")
+    if pdf_page_position is not None:
+        ctx_parts.append(f"pdf_page_position={pdf_page_position}")
+    if printed_page_number is not None:
+        ctx_parts.append(f"printed_page_number={printed_page_number}")
+    ctx = ", ".join(ctx_parts) if ctx_parts else "embedded image asset"
+    return f"""Inspect this standalone embedded image extracted from a document ({ctx}).
+Return a single valid JSON object describing ONLY what is visibly present in this image.
 
-    # Test 1: 503 twice, then success on attempt 3 (same KEY_1, no key switch)
-    used_keys_503 = []
-    sleeps_503 = []
+Strict rules:
+1. Do NOT invent names, locations, dates, numbers, or interpretations that cannot be directly verified visually.
+2. If an image appears mostly blank, solid, translucent, or decorative (e.g. a layout panel or mask), state that plainly.
+3. Separate directly observed visual facts from any uncertain interpretations.
+4. Keep the description concise and factual.
 
-    class FakeUsage:
-        prompt_token_count = 100
-        candidates_token_count = 50
-        total_token_count = 150
+Return JSON matching this structure:
+{{
+  "image_category": "photograph | illustration | chart | diagram | decorative_panel | logo_or_icon | blank_or_mask | other",
+  "concise_description": "1-2 sentence strictly factual visual description of what is visible",
+  "observed_facts": ["short verifiable visual facts"],
+  "visible_text": "exact text visibly rendered inside this image asset, or null",
+  "uncertain_details": ["anything ambiguous or not determinable from this image alone"],
+  "confidence": "high | medium | low"
+}}"""
 
-    class FakeResponse:
-        text = '{"page_number": 7, "visual_elements": [], "relationships": [], "uncertain_items": []}'
-        usage_metadata = FakeUsage()
 
-    def mock_503_then_ok(api_key, img_path, prompt, model_name):
-        used_keys_503.append(api_key)
-        if len(used_keys_503) < 3:
-            raise RuntimeError("503 UNAVAILABLE: model overloaded, retry-after 0.2")
-        return FakeResponse()
-
-    res_503 = extract_visual_page(
-        sample_img,
-        7,
-        credential_label="KEY_1",
-        generate_fn=mock_503_then_ok,
-        sleep_fn=lambda s: sleeps_503.append(round(s, 3)),
-        base_backoff_seconds=0.1,
+def describe_embedded_image(
+    image_path,
+    *,
+    asset_id=None,
+    pdf_page_position=None,
+    printed_page_number=None,
+    credential_label="KEY_1",
+    model_name=MODEL_NAME,
+    env_path=None,
+    generate_fn=None,
+):
+    """Analyse a single embedded image asset using the existing Gemini Vision config."""
+    img_p = Path(image_path)
+    if not img_p.is_file():
+        return {"response_status": "FAILED", "error_category": "MISSING_FILE", "error_message": f"Image not found: {img_p}"}
+    creds = load_api_credentials(env_path=env_path)
+    api_key = creds.get(credential_label)
+    if not api_key and generate_fn is None:
+        return {"response_status": "FAILED", "error_category": "MISSING_CREDENTIAL", "error_message": f"Credential {credential_label} not configured."}
+    prompt = build_embedded_image_prompt(
+        asset_id=asset_id,
+        pdf_page_position=pdf_page_position,
+        printed_page_number=printed_page_number,
     )
-    ok_503 = (
-        res_503["response_status"] == "SUCCESS"
-        and res_503["attempts_made"] == 3
-        and len(set(used_keys_503)) == 1
-        and len(sleeps_503) == 2
-        and res_503["credential_label"] == "KEY_1"
-    )
-    print(
-        f"Test 503 retry (max 3 attempts, same key): {'PASS' if ok_503 else 'FAIL'} "
-        f"(status={res_503['response_status']}, attempts={res_503['attempts_made']}, sleeps={sleeps_503})"
-    )
-
-    # Test 2: 429 RESOURCE_EXHAUSTED stops immediately on attempt 1 without key rotation
-    used_keys_429 = []
-    sleeps_429 = []
-
-    def mock_429(api_key, img_path, prompt, model_name):
-        used_keys_429.append(api_key)
-        raise RuntimeError("429 RESOURCE_EXHAUSTED: Quota exceeded for project.")
-
-    res_429 = extract_visual_page(
-        sample_img,
-        7,
-        credential_label="KEY_1",
-        generate_fn=mock_429,
-        sleep_fn=lambda s: sleeps_429.append(s),
-    )
-    ok_429 = (
-        res_429["response_status"] == "FAILED"
-        and res_429["error_category"] == "QUOTA_EXHAUSTED"
-        and res_429["attempts_made"] == 1
-        and len(used_keys_429) == 1
-        and len(sleeps_429) == 0
-    )
-    print(
-        f"Test 429 stop without rotation: {'PASS' if ok_429 else 'FAIL'} "
-        f"(status={res_429['response_status']}, category={res_429['error_category']}, attempts={res_429['attempts_made']})"
-    )
-
-    return ok_503 and ok_429
+    caller = generate_fn if generate_fn is not None else _default_generate_fn
+    started = time.perf_counter()
+    try:
+        resp = caller(api_key, img_p, prompt, model_name)
+        raw_text = getattr(resp, "text", None) or ""
+        usage = getattr(resp, "usage_metadata", None)
+        parsed = json.loads(raw_text)
+        return {
+            "response_status": "SUCCESS",
+            "asset_id": asset_id,
+            "model_name": model_name,
+            "credential_label": credential_label,
+            "processing_time_seconds": round(time.perf_counter() - started, 3),
+            "total_token_count": getattr(usage, "total_token_count", None) if usage else None,
+            "parsed_result": parsed,
+            "error_category": None,
+            "error_message": None,
+        }
+    except Exception as exc:
+        cat, _retryable, _hint = classify_api_error(exc)
+        return {
+            "response_status": "FAILED",
+            "asset_id": asset_id,
+            "model_name": model_name,
+            "credential_label": credential_label,
+            "processing_time_seconds": round(time.perf_counter() - started, 3),
+            "total_token_count": None,
+            "parsed_result": None,
+            "error_category": cat,
+            "error_message": sanitize_text(f"{type(exc).__name__}: {exc}", list(creds.values())),
+        }
 
 
 def main():
@@ -599,6 +725,8 @@ def main():
             f"{label}: configured={info['configured']} valid={info['valid']} "
             f"distinct={info['distinct_from_other_keys']} has_model={info['has_target_model']}"
         )
+
+    from tests.stage_validators import run_simulated_error_tests
 
     sim_ok = run_simulated_error_tests()
     if not sim_ok:

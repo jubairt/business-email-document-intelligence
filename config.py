@@ -53,6 +53,24 @@ def load_env_settings(env_path=None):
     except ValueError:
         embedding_dimension = EMBEDDING_DIMENSION
 
+    enable_runtime_vision = _get("ENABLE_RUNTIME_VISION", "false").lower() in ("1", "true", "yes", "on")
+    try:
+        max_vision_calls_per_doc = max(0, int(_get("MAX_VISION_CALLS_PER_DOC", "5")))
+    except ValueError:
+        max_vision_calls_per_doc = 5
+    try:
+        visual_min_drawing_count = max(1, int(_get("VISUAL_MIN_DRAWING_COUNT", "25")))
+    except ValueError:
+        visual_min_drawing_count = 25
+    try:
+        visual_min_image_cov = float(_get("VISUAL_MIN_IMAGE_COV", "0.10"))
+    except ValueError:
+        visual_min_image_cov = 0.10
+    try:
+        visual_min_drawing_cov = float(_get("VISUAL_MIN_DRAWING_COV", "0.15"))
+    except ValueError:
+        visual_min_drawing_cov = 0.15
+
     database_url = _get("DATABASE_URL", "")
     return {
         "project_dir": PROJECT_DIR,
@@ -64,6 +82,11 @@ def load_env_settings(env_path=None):
         "vector_index_dir": vector_index_path,
         "embedding_model": embedding_model,
         "embedding_dimension": embedding_dimension,
+        "enable_runtime_vision": enable_runtime_vision,
+        "max_vision_calls_per_doc": max_vision_calls_per_doc,
+        "visual_min_drawing_count": visual_min_drawing_count,
+        "visual_min_image_cov": visual_min_image_cov,
+        "visual_min_drawing_cov": visual_min_drawing_cov,
         "reference_docs_dir": ref_path,
         "defender_path": _get("DEFENDER_PATH", ""),
         "database_url": database_url,

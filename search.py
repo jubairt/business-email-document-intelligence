@@ -29,7 +29,7 @@ import gemini_vision
 logger = logging.getLogger(__name__)
 
 
-INDEXING_STRATEGY_VERSION = "stage12_v1"
+INDEXING_STRATEGY_VERSION = "stage12_v2"
 INDEX_FORMAT_VERSION = "faiss_idmap2_flatip_v1"
 MAX_WINDOW_WORDPIECES = 240
 DEFAULT_BATCH_SIZE = 32
@@ -52,6 +52,12 @@ DEFAULT_MAX_EMAIL_THREAD_DOCS = 2
 MAX_METADATA_BOOST = 0.006
 MAX_METADATA_BOOST_RATIO = 0.20
 MIN_FAISS_RELEVANCE_FOR_BOOST = 0.30
+DEFAULT_FTS_RRF_WEIGHT = 1.3
+DEFAULT_FAISS_RRF_WEIGHT = 1.0
+MAX_EXACT_MATCH_BOOST = 0.012
+_EXACT_MATCH_ACRONYM_STOPWORDS = frozenset({
+    "HM", "UK", "GB", "US", "THE", "AND", "FOR", "WHO", "HOW", "WHY", "WHAT",
+})
 
 _MONTH_MAP = {
     "january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3,
@@ -70,6 +76,11 @@ FAISS_INDEX_FILENAME = "chunks.faiss"
 MAPPING_FILENAME = "faiss_mapping.json"
 MANIFEST_FILENAME = "index_manifest.json"
 PREVIOUS_BACKUP_DIRNAME = "_previous_valid"
+ROW_VECTOR_INDEX_DIRNAME = "vector_index_rows"
+ROW_INDEX_STRATEGY_VERSION = "table_row_v1"
+DEFAULT_ROW_SEARCH_TOP_K = 8
+MAX_ROW_PARENT_BOOST_BOTH = 0.028
+MAX_ROW_PARENT_BOOST_SINGLE = 0.018
 
 _MODEL_CACHE = {}
 _TOKENIZER_CACHE = None
@@ -368,6 +379,21 @@ def build_chunk_windows(chunk, tokenizer=None, max_wordpieces=MAX_WINDOW_WORDPIE
             prefix = ""
 
         raw_windows = _pack_items_with_prefix(prefix, body_items, tok, max_wordpieces=max_wordpieces, overlap_items=1)
+
+        # Generic source-linked focused retrieval windows for individual visual data elements
+        # (reduces embedding dilution inside large multi-element visual chunks without altering DB records).
+        seen_focused = set(raw_windows)
+        focused_prefix = "\n".join(short_meta).strip()
+        for ln in body_items:
+            m_el = re.match(r"^\s*-\s*\[(el_[A-Za-z0-9_]+):(data_value|bubble_node)\]\s*([^|]+)", ln)
+            if not m_el:
+                continue
+            el_id, el_kind, raw_label = m_el.group(1), m_el.group(2), m_el.group(3).strip()
+            clean_label = re.sub(r"\s*\(value=[^)]+\)\s*", " ", raw_label).strip()
+            focused_text = f"{focused_prefix}\n{clean_label} ({el_kind}: {el_id})".strip() if focused_prefix else f"{clean_label} ({el_kind}: {el_id})"
+            if focused_text not in seen_focused and count_wordpieces(focused_text, tok) <= max_wordpieces:
+                seen_focused.add(focused_text)
+                raw_windows.append(focused_text)
 
     else:
         # Generic fallback for any future long prose or unknown chunk
@@ -989,6 +1015,9 @@ def search_faiss(
             "chunk_type": rec.get("chunk_type"),
             "section_title": rec.get("section_title"),
             "page_numbers": rec.get("page_numbers"),
+            "source_element_ids": rec.get("source_element_ids"),
+            "bounding_boxes": rec.get("bounding_boxes"),
+            "relationships": rec.get("relationships"),
             "quality_status": rec.get("quality_status"),
             "source_references": rec.get("source_references"),
             "content": rec.get("content"),
@@ -1053,6 +1082,9 @@ def search_keyword(
             "chunk_type": rec.get("chunk_type"),
             "section_title": rec.get("section_title"),
             "page_numbers": rec.get("page_numbers"),
+            "source_element_ids": rec.get("source_element_ids"),
+            "bounding_boxes": rec.get("bounding_boxes"),
+            "relationships": rec.get("relationships"),
             "quality_status": rec.get("quality_status"),
             "source_references": rec.get("source_references"),
             "content": rec.get("content"),
@@ -1832,15 +1864,59 @@ def _score_metadata_boost(rec, fused_item, intent, date_bounds):
     return round(min(cap, raw_boost), 8), reasons, src_date_raw
 
 
+def _extract_generic_exact_signals(query_text):
+    """Extract currency/unit amounts, percentages, and uppercase acronyms from any query."""
+    q = str(query_text or "")
+    money_pct = re.findall(
+        r"[£$€]\s?\d[\d,]*(?:\.\d+)?\s?(?:bn|m|k|million|billion)?|\b\d+(?:\.\d+)?%",
+        q,
+        flags=re.IGNORECASE,
+    )
+    acronyms = [
+        a for a in re.findall(r"\b[A-Z]{2,8}\b", q)
+        if a not in _EXACT_MATCH_ACRONYM_STOPWORDS
+    ]
+    return [t.lower().strip() for t in money_pct], [a.lower() for a in acronyms]
+
+
+def _score_generic_exact_match(chunk_dict, money_pct, acronyms):
+    """Score exact query-signal matches against content, section_title, and structured bounding_boxes."""
+    if not chunk_dict or (not money_pct and not acronyms):
+        return 0.0
+    parts = [
+        str(chunk_dict.get("section_title") or ""),
+        str(chunk_dict.get("content") or ""),
+    ]
+    for box in (chunk_dict.get("bounding_boxes") or []):
+        if isinstance(box, dict):
+            if box.get("label"):
+                parts.append(str(box["label"]))
+            if box.get("displayed_value"):
+                parts.append(str(box["displayed_value"]))
+    haystack = " ".join(parts).lower()
+    score = 0.0
+    for tok in money_pct:
+        if tok in haystack:
+            score += 1.0
+    for acr in acronyms:
+        if re.search(rf"\b{re.escape(acr)}\b", haystack):
+            score += 0.6
+    return score
+
+
 def reciprocal_rank_fusion(
     semantic_candidates,
     keyword_candidates,
     k=DEFAULT_RRF_K,
     top_k=None,
     extra_query_results=None,
+    semantic_weight=DEFAULT_FAISS_RRF_WEIGHT,
+    keyword_weight=DEFAULT_FTS_RRF_WEIGHT,
 ):
-    """Fuse semantic and keyword candidate lists using standard Reciprocal Rank Fusion: sum 1 / (k + rank)."""
+    """Fuse semantic and keyword candidate lists using weighted Reciprocal Rank Fusion."""
     k_val = int(k)
+    sem_w = float(semantic_weight)
+    kw_w = float(keyword_weight)
     fused = {}
 
     def _get_entry(cid):
@@ -1863,7 +1939,7 @@ def reciprocal_rank_fusion(
         for rank, item in enumerate(items or [], 1):
             cid = str(item["chunk_id"])
             entry = _get_entry(cid)
-            entry["rrf_score"] += 1.0 / (k_val + rank)
+            entry["rrf_score"] += sem_w / (k_val + rank)
             sc = round(float(item["score"]), 6)
             if entry["faiss_score"] is None or sc > entry["faiss_score"]:
                 entry["faiss_score"] = sc
@@ -1883,7 +1959,7 @@ def reciprocal_rank_fusion(
             entry = _get_entry(cid)
             raw_sc = item.get("rank_score", item.get("score"))
             sc = round(float(raw_sc), 6) if raw_sc is not None else None
-            entry["rrf_score"] += 1.0 / (k_val + rank)
+            entry["rrf_score"] += kw_w / (k_val + rank)
             if sc is not None and (entry["fts_score"] is None or sc > entry["fts_score"]):
                 entry["fts_score"] = sc
             if entry["fts_rank"] is None or rank < entry["fts_rank"]:
@@ -1956,6 +2032,455 @@ def _resolve_retrieval_limits(
     }
 
 
+def _default_row_index_dir(settings=None):
+    st = settings or config.load_env_settings()
+    base = Path(st["vector_index_dir"])
+    return base.parent / ROW_VECTOR_INDEX_DIRNAME
+
+
+def sync_table_row_faiss_index(
+    env_path=None,
+    vector_index_dir=None,
+    force_rebuild=False,
+    document_id=None,
+    batch_size=DEFAULT_BATCH_SIZE,
+):
+    """Incrementally synchronize the companion table-row FAISS index against table_row_search."""
+    t0 = time.perf_counter()
+    proc = psutil.Process()
+    settings = config.load_env_settings(env_path=env_path)
+    model_name = settings["embedding_model"]
+    dim = int(settings["embedding_dimension"])
+    target_dir = Path(vector_index_dir) if vector_index_dir else _default_row_index_dir(settings)
+    strategy_sig = f"{ROW_INDEX_STRATEGY_VERSION}|{model_name}|{dim}"
+
+    rows = database.fetch_table_rows_for_indexing(document_id=document_id, env_path=env_path)
+    row_by_id = {str(r["row_id"]): r for r in rows}
+    row_hashes = {
+        rid: compute_chunk_content_hash(r["searchable_text"], strategy_sig)
+        for rid, r in row_by_id.items()
+    }
+
+    valid_existing, load_reason, loaded = (False, "Forced rebuild requested.", None)
+    if not force_rebuild:
+        valid_existing, load_reason, loaded = _load_existing_live_index(target_dir, expected_dim=dim)
+        if valid_existing and loaded["manifest"].get("strategy_signature") != strategy_sig:
+            valid_existing = False
+            load_reason = "Row index strategy mismatch; rebuilding."
+
+    if valid_existing and loaded is not None:
+        index = loaded["index"]
+        prev_chunks_map = loaded["mapping"]["chunks"]
+        prev_vectors_map = loaded["mapping"]["vectors"]
+        rebuilt = False
+    else:
+        index = _create_empty_index(dim)
+        prev_chunks_map = {}
+        prev_vectors_map = {}
+        rebuilt = True
+
+    existing_ids = set(prev_chunks_map.keys())
+    target_ids = set(row_by_id.keys())
+    deleted_rids = sorted(existing_ids - target_ids)
+    added_rids = sorted(target_ids - existing_ids)
+    modified_rids = sorted(
+        rid for rid in (existing_ids & target_ids)
+        if prev_chunks_map[rid].get("content_sha256") != row_hashes[rid]
+    )
+    unchanged_rids = sorted(
+        rid for rid in (existing_ids & target_ids)
+        if prev_chunks_map[rid].get("content_sha256") == row_hashes[rid]
+    )
+
+    if not rebuilt and not deleted_rids and not added_rids and not modified_rids:
+        return {
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+            "vector_index_dir": str(target_dir),
+            "rebuilt": False,
+            "added_rows": 0,
+            "modified_rows": 0,
+            "deleted_rows": 0,
+            "unchanged_rows": len(unchanged_rids),
+            "embeddings_generated": 0,
+            "total_indexed_rows": len(prev_chunks_map),
+            "total_indexed_vectors": int(index.ntotal),
+            "id_collisions_resolved": 0,
+            "elapsed_seconds": round(time.perf_counter() - t0, 3),
+            "rss_memory_mb": round(proc.memory_info().rss / (1024 * 1024), 2),
+        }
+
+    ids_to_remove = []
+    for rid in deleted_rids + modified_rids:
+        old_vids = prev_chunks_map[rid].get("vector_ids") or []
+        ids_to_remove.extend(int(v) for v in old_vids)
+        for v in old_vids:
+            prev_vectors_map.pop(str(v), None)
+        prev_chunks_map.pop(rid, None)
+    if not rebuilt and ids_to_remove:
+        index.remove_ids(np.array(sorted(set(ids_to_remove)), dtype=np.int64))
+
+    to_embed_rids = sorted(added_rids + modified_rids)
+    used_vector_ids = {int(k) for k in prev_vectors_map.keys()}
+    collision_count = 0
+    if to_embed_rids:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        texts = []
+        vids = []
+        for rid in to_embed_rids:
+            r = row_by_id[rid]
+            rhash = row_hashes[rid]
+            vid, col = make_vector_id(rid, 1, rhash, used_vector_ids)
+            collision_count += col
+            texts.append(r["searchable_text"])
+            vids.append(vid)
+            prev_chunks_map[rid] = {
+                "chunk_id": rid,
+                "parent_chunk_id": r["parent_chunk_id"],
+                "document_id": r["document_id"],
+                "page_numbers": r["page_numbers"],
+                "pdf_page_position": r["pdf_page_position"],
+                "printed_page_number": r["printed_page_number"],
+                "row_label": r["row_label"],
+                "content_sha256": rhash,
+                "total_windows": 1,
+                "vector_ids": [vid],
+                "indexed_at": now_iso,
+            }
+            prev_vectors_map[str(vid)] = {
+                "chunk_id": rid,
+                "parent_chunk_id": r["parent_chunk_id"],
+                "document_id": r["document_id"],
+                "window_number": 1,
+                "total_windows": 1,
+                "window_id": f"{rid}__w001of001",
+            }
+        vecs = embed_texts_cpu(texts, batch_size=batch_size, expected_dim=dim)
+        index.add_with_ids(vecs, np.array(vids, dtype=np.int64))
+
+    mapping = {
+        "index_version": INDEX_FORMAT_VERSION,
+        "strategy_signature": strategy_sig,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "chunks": prev_chunks_map,
+        "vectors": prev_vectors_map,
+    }
+    manifest = {
+        "build_timestamp": mapping["updated_at"],
+        "strategy_signature": strategy_sig,
+        "embedding_model": model_name,
+        "embedding_dimension": dim,
+        "total_indexed_chunks": len(prev_chunks_map),
+        "total_indexed_vectors": int(index.ntotal),
+        "rebuilt": rebuilt,
+    }
+    _publish_index_atomic(target_dir, index, mapping, manifest, expected_dim=dim)
+    return {
+        "completed_at": mapping["updated_at"],
+        "vector_index_dir": str(target_dir),
+        "rebuilt": rebuilt,
+        "added_rows": len(added_rids),
+        "modified_rows": len(modified_rids),
+        "deleted_rows": len(deleted_rids),
+        "unchanged_rows": len(unchanged_rids),
+        "embeddings_generated": len(to_embed_rids),
+        "total_indexed_rows": len(prev_chunks_map),
+        "total_indexed_vectors": int(index.ntotal),
+        "id_collisions_resolved": collision_count,
+        "elapsed_seconds": round(time.perf_counter() - t0, 3),
+        "rss_memory_mb": round(proc.memory_info().rss / (1024 * 1024), 2),
+    }
+
+
+def search_table_rows_faiss(
+    query_text,
+    top_k=DEFAULT_ROW_SEARCH_TOP_K,
+    document_id=None,
+    allowed_document_ids=None,
+    vector_index_dir=None,
+    env_path=None,
+):
+    """Semantic search over the companion table-row FAISS index."""
+    clean_q = str(query_text or "").strip()
+    if not clean_q:
+        return []
+    settings = config.load_env_settings(env_path=env_path)
+    dim = int(settings["embedding_dimension"])
+    target_dir = Path(vector_index_dir) if vector_index_dir else _default_row_index_dir(settings)
+    ok, _reason, loaded = _get_cached_live_index(target_dir, expected_dim=dim)
+    if not ok or not loaded:
+        return []
+    index = loaded["index"]
+    vec_map = loaded["mapping"]["vectors"]
+    if int(index.ntotal) == 0:
+        return []
+    q_vec = embed_texts_cpu([clean_q], expected_dim=dim)
+    allowed_set = set(str(d) for d in allowed_document_ids) if allowed_document_ids is not None else None
+    fetch_k = min(int(index.ntotal), max(int(top_k) * 4, 24))
+    scores, vids = index.search(q_vec, fetch_k)
+    hits = []
+    for sc, vid in zip(scores[0], vids[0]):
+        if int(vid) <= 0:
+            continue
+        meta = vec_map.get(str(int(vid)))
+        if not meta:
+            continue
+        doc_id = str(meta.get("document_id") or "")
+        if document_id and doc_id != str(document_id):
+            continue
+        if allowed_set is not None and doc_id not in allowed_set:
+            continue
+        hits.append({
+            "row_id": meta["chunk_id"],
+            "parent_chunk_id": meta.get("parent_chunk_id"),
+            "document_id": doc_id,
+            "score": round(float(sc), 6),
+        })
+        if len(hits) >= int(top_k):
+            break
+    return hits
+
+
+def parse_table_query_facets(query_text):
+    """Extract generic reporting-period, value-kind, and short distinctive code facets from a query."""
+    q = str(query_text or "")
+    q_low = q.lower()
+    years = re.findall(r"\b((?:19|20)\d{2})\b", q)
+    rel_period = None
+    if re.search(r"\b(?:previous|prior|last|preceding)\s+year\b", q_low):
+        rel_period = "previous"
+    elif re.search(r"\b(?:current|latest|this)\s+year\b", q_low):
+        rel_period = "current"
+
+    val_kind = None
+    if re.search(r"\b(?:percentage|percent|proportion|share)\b|%", q_low):
+        val_kind = "percentage"
+    elif re.search(r"\b(?:amount|value|how much|invested|worth|cost|balance)\b|[£$€¥]", q_low):
+        val_kind = "amount"
+
+    short_codes = [
+        tok.upper()
+        for tok in re.findall(r"\b[A-Z]{2,8}\b", q)
+        if tok.upper() not in _EXACT_MATCH_ACRONYM_STOPWORDS
+    ]
+    return {
+        "years": list(dict.fromkeys(years)),
+        "relative_period": rel_period,
+        "value_kind": val_kind,
+        "short_codes": list(dict.fromkeys(short_codes)),
+    }
+
+
+def match_row_columns_for_query(row_values, facets):
+    """Return column-value pairs matching query reporting-year and Amount/% facets without altering values."""
+    if not isinstance(row_values, dict) or not row_values or not isinstance(facets, dict):
+        return []
+    years = list(facets.get("years") or [])
+    rel_period = facets.get("relative_period")
+    val_kind = facets.get("value_kind")
+
+    # Resolve relative period ("current"/"previous") against distinct 4-digit years found in column headers
+    if not years and rel_period:
+        col_years = sorted(
+            {
+                int(y)
+                for col in row_values.keys()
+                for y in re.findall(r"\b((?:19|20)\d{2})\b", str(col))
+            }
+        )
+        if col_years:
+            target_y = col_years[-1] if rel_period == "current" else (col_years[-2] if len(col_years) >= 2 else col_years[0])
+            years = [str(target_y)]
+
+    # Skip the first label column when matching value columns
+    col_items = list(row_values.items())
+    matched = []
+    for col_name, val in col_items:
+        c_str = str(col_name)
+        c_low = c_str.lower()
+        v_str = str(val or "").strip()
+        if years and not any(y in c_str for y in years):
+            continue
+        is_pct_col = ("%" in c_str) or ("percent" in c_low) or (v_str.endswith("%"))
+        if val_kind == "percentage" and not is_pct_col:
+            continue
+        if val_kind == "amount" and is_pct_col:
+            continue
+        if years or val_kind:
+            matched.append({"column": c_str, "value": v_str, "value_kind": "percentage" if is_pct_col else "amount"})
+    return matched
+
+
+def detect_table_ambiguity(results, max_candidates=4, score_ratio_threshold=0.80, score_delta_threshold=0.008):
+    """Detect when multiple distinct table chunks legitimately match a query with close scores.
+
+    Distinguishes genuinely ambiguous multi-table matches from a clear single winner
+    (or a unique exact short-code row match). Never hardcodes entity or page names.
+    """
+    table_hits = [
+        r for r in (results or [])
+        if r and (r.get("content_type") == "table" or r.get("matched_table_rows"))
+    ]
+    if len(table_hits) < 2:
+        return {
+            "is_ambiguous": False,
+            "reason": "fewer_than_two_table_candidates",
+            "candidate_count": len(table_hits),
+            "candidates": [],
+            "clarification_prompt": None,
+        }
+
+    def _sc(item):
+        return float(item.get("effective_score") if item.get("effective_score") is not None else (item.get("rrf_score") or 0.0))
+
+    top_item = table_hits[0]
+    top_sc = _sc(top_item)
+    if top_sc <= 0.0:
+        return {
+            "is_ambiguous": False,
+            "reason": "no_positive_score",
+            "candidate_count": len(table_hits),
+            "candidates": [],
+            "clarification_prompt": None,
+        }
+
+    # Unique exact short-code match on the top hit indicates a clear winner, not ambiguity
+    top_exact = any(bool(mr.get("exact_code_match")) for mr in (top_item.get("matched_table_rows") or []))
+    other_exact = any(
+        any(bool(mr.get("exact_code_match")) for mr in (r.get("matched_table_rows") or []))
+        for r in table_hits[1:]
+    )
+    if top_exact and not other_exact:
+        return {
+            "is_ambiguous": False,
+            "reason": "unique_exact_row_code_match",
+            "candidate_count": len(table_hits),
+            "candidates": [],
+            "clarification_prompt": None,
+        }
+
+    close_candidates = []
+    for r in table_hits:
+        sc = _sc(r)
+        if (sc >= top_sc * float(score_ratio_threshold)) or ((top_sc - sc) <= float(score_delta_threshold)):
+            sr = r.get("source_references") or {}
+            m_rows = r.get("matched_table_rows") or []
+            close_candidates.append({
+                "chunk_id": r.get("chunk_id"),
+                "document_id": r.get("document_id"),
+                "original_filename": r.get("original_filename"),
+                "section_title": r.get("section_title"),
+                "table_title": (m_rows[0].get("table_title") if m_rows else r.get("section_title")),
+                "page_numbers": r.get("page_numbers"),
+                "pdf_page_position": sr.get("pdf_page_position"),
+                "printed_page_number": sr.get("printed_page_number"),
+                "score": round(sc, 8),
+                "matched_row_labels": [mr.get("row_label") for mr in m_rows if mr.get("row_label")],
+                "matched_columns": [
+                    f"{mc.get('column')}: {mc.get('value')}"
+                    for mr in m_rows
+                    for mc in (mr.get("matched_columns") or [])
+                ],
+            })
+        if len(close_candidates) >= int(max_candidates):
+            break
+
+    distinct_tables = {
+        (str(c.get("document_id") or ""), str(c.get("chunk_id") or ""))
+        for c in close_candidates
+    }
+    distinct_pages = {tuple(c.get("page_numbers") or []) for c in close_candidates}
+    is_ambiguous = len(distinct_tables) >= 2 and len(distinct_pages) >= 2
+
+    clarification = None
+    if is_ambiguous:
+        options = []
+        for idx, c in enumerate(close_candidates, 1):
+            pg_lbl = (
+                f"printed page {c['printed_page_number']} (PDF page {c['pdf_page_position']})"
+                if c.get("printed_page_number") is not None and c.get("pdf_page_position") is not None
+                else f"PDF page {(c.get('page_numbers') or ['?'])[0]}"
+            )
+            title = c.get("table_title") or c.get("section_title") or "Untitled table"
+            row_part = f" [rows: {', '.join(c['matched_row_labels'][:2])}]" if c.get("matched_row_labels") else ""
+            options.append(f"({idx}) {title} — {pg_lbl}{row_part}")
+        clarification = (
+            "Multiple tables match this query closely. Please specify the section, entity, "
+            "or page you mean: " + "; ".join(options) + "."
+        )
+
+    return {
+        "is_ambiguous": is_ambiguous,
+        "reason": "multiple_close_distinct_tables" if is_ambiguous else "single_clear_candidate",
+        "candidate_count": len(close_candidates),
+        "candidates": close_candidates if is_ambiguous else [],
+        "clarification_prompt": clarification,
+    }
+
+
+def search_table_rows_hybrid(
+    query_text,
+    top_k=DEFAULT_ROW_SEARCH_TOP_K,
+    document_id=None,
+    allowed_document_ids=None,
+    vector_index_dir=None,
+    env_path=None,
+    conn=None,
+    rrf_k=DEFAULT_RRF_K,
+):
+    """Fuse row-level FAISS semantic search + PostgreSQL FTS over table_row_search."""
+    clean_q = str(query_text or "").strip()
+    if not clean_q:
+        return []
+    sem_hits = search_table_rows_faiss(
+        clean_q,
+        top_k=max(int(top_k), 10),
+        document_id=document_id,
+        allowed_document_ids=allowed_document_ids,
+        vector_index_dir=vector_index_dir,
+        env_path=env_path,
+    )
+    fts_hits = database.search_table_rows_fts(
+        clean_q,
+        top_k=max(int(top_k), 10),
+        document_id=document_id,
+        allowed_document_ids=allowed_document_ids,
+        env_path=env_path,
+        conn=conn,
+    )
+    if not sem_hits and not fts_hits:
+        return []
+
+    fused = {}
+    for rank, h in enumerate(sem_hits, 1):
+        rid = str(h["row_id"])
+        e = fused.setdefault(rid, {"row_id": rid, "rrf_score": 0.0, "faiss_score": None, "fts_score": None, "sources": set()})
+        e["rrf_score"] += DEFAULT_FAISS_RRF_WEIGHT / (int(rrf_k) + rank)
+        e["faiss_score"] = h["score"]
+        e["sources"].add("semantic")
+    for rank, h in enumerate(fts_hits, 1):
+        rid = str(h["row_id"])
+        e = fused.setdefault(rid, {"row_id": rid, "rrf_score": 0.0, "faiss_score": None, "fts_score": None, "sources": set()})
+        e["rrf_score"] += DEFAULT_FTS_RRF_WEIGHT / (int(rrf_k) + rank)
+        e["fts_score"] = round(float(h["rank_score"]), 6)
+        e["sources"].add("full_text")
+
+    ranked = sorted(fused.values(), key=lambda x: (-x["rrf_score"], x["row_id"]))[: int(top_k)]
+    row_records = database.fetch_table_rows_by_ids([r["row_id"] for r in ranked], env_path=env_path, conn=conn)
+    out = []
+    for r in ranked:
+        rec = row_records.get(r["row_id"])
+        if not rec:
+            continue
+        out.append({
+            **rec,
+            "row_rrf_score": round(float(r["rrf_score"]), 8),
+            "row_faiss_score": r["faiss_score"],
+            "row_fts_score": r["fts_score"],
+            "row_retrieval_source": "both" if len(r["sources"]) == 2 else next(iter(r["sources"])),
+        })
+    return out
+
+
 def search_hybrid(
     query_text,
     top_k=5,
@@ -1978,6 +2503,7 @@ def search_hybrid(
     expanded_faiss_k=None,
     expanded_fts_k=None,
     enable_metadata_retrieval=True,
+    enable_table_row_search=True,
 ):
     """Retrieve FAISS + PostgreSQL candidates (with Stage 15.1 expansion & Stage 15.3 metadata awareness), fuse with RRF, and hydrate."""
     global _LAST_HYBRID_TRACE
@@ -2118,8 +2644,14 @@ def search_hybrid(
         )
         total_unique_fused = len(fused_all)
 
-        # Hydrate candidates for metadata scoring when soft preferences apply, else hydrate final top_k only
-        hydrate_cap = max(int(top_k) * 3, 15) if meta_trace["soft_preferences_active"] else int(top_k)
+        # Hydrate candidates for exact-signal or metadata scoring when applicable
+        money_pct_sigs, acronym_sigs = _extract_generic_exact_signals(clean_q)
+        has_exact_signals = bool(money_pct_sigs or acronym_sigs)
+        hydrate_cap = (
+            max(int(top_k) * 3, 25)
+            if (meta_trace["soft_preferences_active"] or has_exact_signals)
+            else int(top_k)
+        )
         fused_slice = fused_all[:hydrate_cap]
 
         if fused_slice:
@@ -2130,6 +2662,27 @@ def search_hybrid(
                 pg_records = database.fetch_chunks_by_ids(top_cids, env_path=env_path, conn=pg_conn)
         else:
             pg_records = {}
+
+        # Generic exact-match boost over content, section_title, and structured bounding_boxes
+        if has_exact_signals and fused_slice:
+            for item in fused_slice:
+                ch = pg_records.get(item["chunk_id"])
+                if not ch:
+                    continue
+                em = _score_generic_exact_match(ch, money_pct_sigs, acronym_sigs)
+                if em > 0:
+                    item["rrf_score"] = round(
+                        float(item["rrf_score"]) + min(MAX_EXACT_MATCH_BOOST, 0.005 * em),
+                        8,
+                    )
+            fused_slice.sort(
+                key=lambda x: (
+                    -round(x["rrf_score"], 12),
+                    -(x["faiss_score"] if x["faiss_score"] is not None else -1.0),
+                    -(x["fts_score"] if x["fts_score"] is not None else -1.0),
+                    x["chunk_id"],
+                )
+            )
 
         # Explicit final/last-page metadata lookup for matching multi-page PDF / candidate documents
         final_page_cids = set()
@@ -2192,6 +2745,115 @@ def search_hybrid(
                         })
                         existing_fused_cids.add(pcid)
 
+        # Table-aware row-to-parent hybrid retrieval (keeps original table_full as authoritative chunk)
+        matched_rows_by_parent = {}
+        row_trace = {"enabled": False, "rows_matched": 0, "parents_boosted": 0}
+        if (
+            enable_table_row_search
+            and chunks_override is None
+            and keyword_override is None
+            and content_type in (None, "table")
+        ):
+            try:
+                row_hits = search_table_rows_hybrid(
+                    clean_q,
+                    top_k=DEFAULT_ROW_SEARCH_TOP_K,
+                    document_id=document_id,
+                    allowed_document_ids=allowed_doc_ids,
+                    env_path=env_path,
+                    conn=pg_conn,
+                    rrf_k=rrf_k,
+                )
+                row_trace["enabled"] = True
+                row_trace["rows_matched"] = len(row_hits)
+                query_facets = parse_table_query_facets(clean_q)
+                short_code_set = set(query_facets["short_codes"])
+                row_trace["query_facets"] = query_facets
+                if row_hits:
+                    existing_map = {str(x["chunk_id"]): x for x in fused_slice}
+                    missing_parent_cids = []
+                    exact_label_parents = set()
+                    for rh in row_hits:
+                        pcid = str(rh["parent_chunk_id"])
+                        r_lbl_up = str(rh.get("row_label") or "").strip().upper()
+                        is_exact_code_hit = bool(short_code_set and r_lbl_up in short_code_set)
+                        if is_exact_code_hit:
+                            exact_label_parents.add(pcid)
+                        matched_cols = match_row_columns_for_query(rh.get("row_values"), query_facets)
+                        matched_rows_by_parent.setdefault(pcid, []).append({
+                            "row_id": rh["row_id"],
+                            "row_order": rh["row_order"],
+                            "row_label": rh["row_label"],
+                            "row_values": rh["row_values"],
+                            "matched_columns": matched_cols,
+                            "exact_code_match": is_exact_code_hit,
+                            "pdf_page_position": rh["pdf_page_position"],
+                            "printed_page_number": rh["printed_page_number"],
+                            "table_title": rh["table_title"],
+                            "units": rh["units"],
+                            "row_rrf_score": rh["row_rrf_score"],
+                            "row_faiss_score": rh["row_faiss_score"],
+                            "row_fts_score": rh["row_fts_score"],
+                            "row_retrieval_source": rh["row_retrieval_source"],
+                        })
+                        if pcid not in existing_map:
+                            missing_parent_cids.append(pcid)
+
+                    if missing_parent_cids:
+                        extra_parents = database.fetch_chunks_by_ids(
+                            sorted(set(missing_parent_cids)),
+                            env_path=env_path,
+                            conn=pg_conn,
+                        )
+                        for pcid, prec in extra_parents.items():
+                            pg_records[pcid] = prec
+                            entry = {
+                                "chunk_id": pcid,
+                                "rrf_score": 0.0,
+                                "faiss_score": None,
+                                "fts_score": None,
+                                "faiss_rank": None,
+                                "fts_rank": None,
+                                "matched_vector_id": None,
+                                "matched_window_id": None,
+                                "matched_window_number": None,
+                                "total_windows": None,
+                                "retrieval_source": "table_row_parent",
+                            }
+                            fused_slice.append(entry)
+                            existing_map[pcid] = entry
+
+                    boosted_cnt = 0
+                    for pcid, rlist in matched_rows_by_parent.items():
+                        entry = existing_map.get(pcid)
+                        if not entry:
+                            continue
+                        best_r = max(rlist, key=lambda x: x["row_rrf_score"])
+                        is_both = best_r["row_retrieval_source"] == "both"
+                        r_boost = (
+                            min(MAX_ROW_PARENT_BOOST_BOTH, float(best_r["row_rrf_score"]) * 0.90)
+                            if is_both
+                            else min(MAX_ROW_PARENT_BOOST_SINGLE, float(best_r["row_rrf_score"]) * 0.65)
+                        )
+                        if pcid in exact_label_parents:
+                            r_boost += 0.014
+                        entry["rrf_score"] = round(float(entry["rrf_score"]) + r_boost, 8)
+                        if entry["retrieval_source"] not in ("both", "table_row_parent"):
+                            entry["retrieval_source"] = f"{entry['retrieval_source']}+table_row"
+                        boosted_cnt += 1
+                    row_trace["parents_boosted"] = boosted_cnt
+                    fused_slice.sort(
+                        key=lambda x: (
+                            -round(x["rrf_score"], 12),
+                            -(x["faiss_score"] if x["faiss_score"] is not None else -1.0),
+                            -(x["fts_score"] if x["fts_score"] is not None else -1.0),
+                            x["chunk_id"],
+                        )
+                    )
+            except Exception as exc:
+                logger.warning("Table-row hybrid search skipped: %s", exc)
+                row_trace["error"] = str(exc)
+
         # Compute valid source-date bounds across candidate pool for normalized recency/oldest boost
         date_bounds = None
         if meta_trace["soft_preferences_active"] and pg_records:
@@ -2247,6 +2909,7 @@ def search_hybrid(
                 "page_numbers": rec.get("page_numbers"),
                 "source_element_ids": rec.get("source_element_ids"),
                 "source_references": rec.get("source_references"),
+                "bounding_boxes": rec.get("bounding_boxes"),
                 "relationships": rec.get("relationships"),
                 "quality_status": rec.get("quality_status"),
                 "extraction_provenance": rec.get("extraction_provenance"),
@@ -2264,6 +2927,7 @@ def search_hybrid(
                 "matched_window_id": item["matched_window_id"],
                 "matched_window_number": item["matched_window_number"],
                 "total_windows": item["total_windows"],
+                "matched_table_rows": matched_rows_by_parent.get(cid, [])[:3],
             })
 
         if meta_trace["soft_preferences_active"]:
@@ -2278,6 +2942,7 @@ def search_hybrid(
             )
         results = scored_results[: int(top_k)]
         meta_trace["metadata_reasons_applied"] = sorted(soft_reasons_seen)
+        ambiguity_info = detect_table_ambiguity(results)
 
         trace = {
             "original_query": clean_q,
@@ -2289,6 +2954,8 @@ def search_hybrid(
             "error_category": expansion_meta.get("error_category"),
             "fallback_reason": expansion_meta.get("fallback_reason"),
             "metadata_retrieval": meta_trace,
+            "table_row_search": row_trace,
+            "ambiguity": ambiguity_info,
             "candidate_limits_config": dict(limits),
             "per_query_limits": per_query_limits,
             "faiss_candidate_count": total_sem_candidates,
@@ -2533,6 +3200,29 @@ def _select_text_context(orig, same_doc_pool):
                 selected.append((cand, "visual_context", 3, "text_referenced_same_page_visual"))
                 break
 
+    # 5. Same-page, same-section co-located table group (including sibling row-group parts sharing parent_id)
+    if orig_sec and orig_pages:
+        matched_table_parents = set()
+        for cand in same_doc_pool:
+            if cand.get("content_type") != "table":
+                continue
+            cand_pages = set(cand.get("page_numbers") or [])
+            if not (orig_pages & cand_pages):
+                continue
+            cand_sec = str(cand.get("section_title") or "").strip().lower()
+            if cand_sec and cand_sec == orig_sec:
+                selected.append((cand, "table_context", 2, "same_section_same_page_table"))
+                cpid = str(cand.get("parent_id") or "").strip()
+                if cpid:
+                    matched_table_parents.add(cpid)
+        if matched_table_parents:
+            for cand in same_doc_pool:
+                if cand.get("content_type") != "table":
+                    continue
+                cpid = str(cand.get("parent_id") or "").strip()
+                if cpid in matched_table_parents:
+                    selected.append((cand, "table_context", 2, "same_section_table_sibling"))
+
     return selected
 
 
@@ -2579,6 +3269,19 @@ def _select_table_context(orig, same_doc_pool, max_items=DEFAULT_MAX_TABLE_CONTE
         elif (not orig_has_footnotes) and (bool(crels.get("footnotes")) or "footnotes:" in str(cand.get("content") or "").lower()):
             selected.append((cand, "table_context", 2, "same_table_footnotes"))
 
+    orig_ctbl_gid = str(orig_rels.get("continued_table_group_id") or "").strip()
+    if orig_ctbl_gid:
+        for cand in same_doc_pool:
+            if cand.get("content_type") != "table":
+                continue
+            cand_cid = str(cand.get("chunk_id") or "")
+            if not cand_cid or cand_cid == cid:
+                continue
+            cand_rels = cand.get("relationships") or {}
+            if str(cand_rels.get("continued_table_group_id") or "").strip() == orig_ctbl_gid:
+                if (cand_rels.get("table_index") != orig_tbl_idx) or (cand.get("page_numbers") != orig.get("page_numbers")):
+                    selected.append((cand, "table_context", 3, "cross_page_table_continuation"))
+
     adj_tables = _adjacent_from_sorted(orig, same_table, "adjacent_context", 3, "same_table_row_group", max_each_side=1)
     if has_embedded_hdrs:
         # When headers/units are already embedded, forward continuations stay priority 3 while earlier parts drop to 4
@@ -2587,10 +3290,11 @@ def _select_table_context(orig, same_doc_pool, max_items=DEFAULT_MAX_TABLE_CONTE
             for cand, role, _, rsn in adj_tables
         ]
     selected.extend(adj_tables)
-    # Bounded co-located explanatory text overlapping table terminology/units (never mixes separate tables)
+
     for exp_txt in _select_page_explanatory_text(orig, same_doc_pool, max_items=1, require_overlap=True):
         selected.append((exp_txt, "table_context", 3, "same_page_table_explanatory_text"))
 
+    selected.sort(key=lambda item: item[2])
     return selected[:max_items]
 
 
@@ -2762,6 +3466,17 @@ def expand_retrieved_context(
                 except (TypeError, ValueError):
                     pass
     has_thread_metadata = any(any(_email_thread_info(ch)) for ch in originals if _is_email_chunk(ch))
+    continued_table_groups = sorted(
+        {
+            (
+                str(ch.get("document_id") or "").strip(),
+                str((ch.get("relationships") or {}).get("continued_table_group_id") or "").strip(),
+            )
+            for ch in originals
+            if str(ch.get("document_id") or "").strip()
+            and str((ch.get("relationships") or {}).get("continued_table_group_id") or "").strip()
+        }
+    )
 
     if context_chunks_override is not None:
         pool_chunks = [dict(c) for c in context_chunks_override]
@@ -2814,6 +3529,28 @@ def expand_retrieved_context(
                                 seen_pool_cids.add(ecid)
                                 pool_chunks.append(extra_ch)
                     db_queries_executed += 1
+            if continued_table_groups:
+                seen_pool_cids = {str(c.get("chunk_id") or "") for c in pool_chunks}
+                ctbl_clauses = []
+                ctbl_params = []
+                for doc_k, ctbl_gid in continued_table_groups:
+                    ctbl_clauses.append("(c.document_id = %s AND c.relationships->>'continued_table_group_id' = %s)")
+                    ctbl_params.extend([doc_k, ctbl_gid])
+                with pg_conn.cursor() as cur:
+                    sql_ctbl = (
+                        database._CHUNK_WITH_DOC_SELECT
+                        + f"\nWHERE ({' OR '.join(ctbl_clauses)})\n"
+                        + "ORDER BY c.document_id ASC, c.page_numbers ASC, c.parent_id ASC, c.chunk_id ASC\nLIMIT 50;"
+                    )
+                    cur.execute(sql_ctbl, ctbl_params)
+                    ctbl_rows = cur.fetchall()
+                    ctbl_cols = [d[0] for d in cur.description]
+                    for extra_ch in database._rows_to_chunk_dicts(ctbl_rows, ctbl_cols):
+                        ecid = str(extra_ch.get("chunk_id") or "")
+                        if ecid and ecid not in seen_pool_cids:
+                            seen_pool_cids.add(ecid)
+                            pool_chunks.append(extra_ch)
+                db_queries_executed += 1
             if has_thread_metadata:
                 email_thread_pool = database.fetch_email_thread_chunks(
                     exclude_document_ids=email_doc_ids,
@@ -2921,242 +3658,6 @@ def _calculate_sha256(file_path):
     return h.hexdigest()
 
 
-def run_stage12_3_validation(env_path=None):
-    """Run full production FAISS indexing plus isolated 17-point Stage 12.3 verification."""
-    import tempfile
-
-    t_start = time.perf_counter()
-    proc = psutil.Process()
-    settings = config.load_env_settings(env_path=env_path)
-    chunks_dir = Path(settings["chunks_dir"])
-    stage10_files = [
-        chunks_dir / "all_chunks.json",
-        chunks_dir / "source_to_chunk_index.json",
-        chunks_dir / "stage10_chunking_summary.json",
-        chunks_dir / "stage10_validation_report.json",
-    ]
-    stage10_hashes_before = {str(p): _calculate_sha256(p) for p in stage10_files if p.is_file()}
-
-    # Live production sync (PostgreSQL -> data/vector_index/)
-    pg_chunks = database.fetch_chunks_for_indexing(env_path=env_path)
-    sync_prod = sync_faiss_index(env_path=env_path)
-    sync_noop = sync_faiss_index(env_path=env_path)
-
-    live_dir = Path(settings["vector_index_dir"])
-    ok_live, live_reason, loaded_live = _load_existing_live_index(live_dir, expected_dim=settings["embedding_dimension"])
-
-    checks = {}
-    details = {
-        "production_sync": sync_prod,
-        "idempotent_noop_sync": sync_noop,
-        "live_index_validation": live_reason,
-    }
-
-    checks["1_postgres_chunks_loaded"] = (len(pg_chunks) == 1430 and sync_prod["postgres_chunks_count"] == 1430)
-
-    # 2, 3, 4. Shape 384, finite float32, L2-normalized across reconstructed index vectors
-    all_vecs = np.vstack([loaded_live["index"].reconstruct(int(vid)) for vid in loaded_live["mapping"]["vectors"].keys()]) if ok_live else np.zeros((0, 384), dtype=np.float32)
-    norms = np.linalg.norm(all_vecs, axis=1) if len(all_vecs) else np.array([])
-    checks["2_embeddings_shape_384"] = (all_vecs.ndim == 2 and all_vecs.shape[1] == 384 and all_vecs.shape[0] == loaded_live["index"].ntotal)
-    checks["3_embeddings_finite_float32"] = (all_vecs.dtype == np.float32 and bool(np.isfinite(all_vecs).all()))
-    checks["4_embeddings_normalized"] = (len(norms) > 0 and bool(np.allclose(norms, 1.0, atol=1e-4)))
-
-    # 5, 6, 7, 8. Multi-window checks & no silent truncation on long table/visual chunks
-    tok = _get_tokenizer(settings["embedding_model"])
-    chunk_map = loaded_live["mapping"]["chunks"]
-    vec_map = loaded_live["mapping"]["vectors"]
-    max_win_wps = max(int(v["wordpiece_count"]) for v in vec_map.values())
-
-    # Check long chunks in live index: HTB ISA cell (421 wps), largest table (1,763 wps), largest visual (2,465 wps)
-    long_table_cid = "chk_b1476a906940a59c"
-    long_cell_cid = "chk_5bffe7f87f5a1c59"
-    long_vis_cid = "chk_9a6f9d8bffeec4de"
-
-    by_id_pg = {c["chunk_id"]: c for c in pg_chunks}
-    win_table = build_chunk_windows(by_id_pg[long_table_cid], tokenizer=tok)
-    win_cell = build_chunk_windows(by_id_pg[long_cell_cid], tokenizer=tok)
-    win_vis = build_chunk_windows(by_id_pg[long_vis_cid], tokenizer=tok)
-
-    # Confirm tail content beyond token 256 is preserved inside windows AND retrievable via FAISS
-    cell_tail_hits = search_faiss("December 2030 orderly run-off HTB ISA provision", top_k=5, env_path=env_path)
-    vis_tail_phrase_present = any("30-39" in w["text"] or "39+" in w["text"] or "Under 30" in w["text"] or "50+" in w["text"] for w in win_vis)
-    table_headers_preserved = all("Table Title: Group" in w["text"] and "Units: In £m" in w["text"] for w in win_table)
-    vis_headers_preserved = all("Visual Title: Aged bands 5 year trend" in w["text"] for w in win_vis)
-
-    checks["5_long_chunks_create_multiple_windows"] = (
-        max_win_wps <= MAX_WINDOW_WORDPIECES
-        and chunk_map[long_table_cid]["total_windows"] > 1
-        and chunk_map[long_cell_cid]["total_windows"] > 1
-        and chunk_map[long_vis_cid]["total_windows"] > 1
-    )
-    checks["6_no_long_content_silently_discarded"] = (
-        any(h["chunk_id"] == long_cell_cid for h in cell_tail_hits)
-        and any("December 2030" in w["text"] for w in win_cell)
-        and vis_tail_phrase_present
-    )
-    checks["7_table_windows_preserve_headers_and_rows"] = table_headers_preserved
-    checks["8_visual_windows_preserve_structure"] = vis_headers_preserved
-
-    # 9. Vector IDs map correctly to PostgreSQL chunks
-    sample_hits = search_faiss("NatWest ordinary shares unlisted investments Bank of England capital", top_k=3, env_path=env_path)
-    checks["9_vector_ids_map_to_pg_chunks"] = (
-        len(sample_hits) > 0
-        and all(h["chunk_id"] in by_id_pg and h["content"] == by_id_pg[h["chunk_id"]]["content"] for h in sample_hits)
-    )
-
-    # 10, 11, 12, 13, 14, 15, 16, 17. Isolated temporary tests (multi-doc, add, unchanged, modify, delete, no dupes, reload, rebuild recovery)
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp_idx_dir = Path(tmpdir) / "test_vec_index"
-        iso_chunks = [
-            {
-                "chunk_id": "chk_docA_001",
-                "parent_id": "pA_1",
-                "document_id": "doc_email_A",
-                "content_type": "text",
-                "chunk_type": "text_section",
-                "content": "Contract renewal clause requires 60 days written notice before expiration.",
-                "wordpiece_count": 14,
-                "section_title": "Renewal Terms",
-                "page_numbers": [1],
-                "quality_status": {"extraction_status": "COMPLETE"},
-                "chunking_version": "stage10_v1",
-            },
-            {
-                "chunk_id": "chk_docB_001",
-                "parent_id": "pB_1",
-                "document_id": "doc_email_B",
-                "content_type": "table",
-                "chunk_type": "table_full",
-                "content": "Table Title: Vendor SLA Targets\nUnits: %\nColumns: Metric | Target\nRows:\n  1. Metric: Uptime ; Target: 99.9%",
-                "wordpiece_count": 28,
-                "section_title": "SLA",
-                "page_numbers": [2],
-                "quality_status": {"extraction_status": "COMPLETE"},
-                "chunking_version": "stage10_v1",
-            },
-        ]
-
-        # Build with 2 documents
-        r_init = sync_faiss_index(vector_index_dir=tmp_idx_dir, chunks_override=iso_chunks)
-        # Re-run unchanged
-        r_unchanged = sync_faiss_index(vector_index_dir=tmp_idx_dir, chunks_override=iso_chunks)
-        # Add 3rd document chunk
-        iso_with_add = iso_chunks + [{
-            "chunk_id": "chk_docC_001",
-            "parent_id": "pC_1",
-            "document_id": "doc_email_C",
-            "content_type": "text",
-            "chunk_type": "text_section",
-            "content": "Invoice #9042 approves cloud infrastructure budget allocation for Q3.",
-            "wordpiece_count": 15,
-            "section_title": "Billing",
-            "page_numbers": [1],
-            "quality_status": {"extraction_status": "COMPLETE"},
-            "chunking_version": "stage10_v1",
-        }]
-        r_add = sync_faiss_index(vector_index_dir=tmp_idx_dir, chunks_override=iso_with_add)
-
-        # Modify docA chunk (check old vector removed and new vector searchable)
-        old_docA_vid = json.loads((tmp_idx_dir / MAPPING_FILENAME).read_text(encoding="utf-8"))["chunks"]["chk_docA_001"]["vector_ids"][0]
-        iso_modified = [dict(c) for c in iso_with_add]
-        iso_modified[0]["content"] = "Updated arbitration clause moves dispute venue to Edinburgh."
-        r_mod = sync_faiss_index(vector_index_dir=tmp_idx_dir, chunks_override=iso_modified)
-        mod_map = json.loads((tmp_idx_dir / MAPPING_FILENAME).read_text(encoding="utf-8"))
-        new_docA_vid = mod_map["chunks"]["chk_docA_001"]["vector_ids"][0]
-        mod_hits = search_faiss("Edinburgh arbitration dispute venue", top_k=2, vector_index_dir=tmp_idx_dir, chunks_override=iso_modified)
-
-        # Delete docB chunk
-        iso_deleted = [c for c in iso_modified if c["chunk_id"] != "chk_docB_001"]
-        r_del = sync_faiss_index(vector_index_dir=tmp_idx_dir, chunks_override=iso_deleted)
-        r_del_repeat = sync_faiss_index(vector_index_dir=tmp_idx_dir, chunks_override=iso_deleted)
-        del_map = json.loads((tmp_idx_dir / MAPPING_FILENAME).read_text(encoding="utf-8"))
-
-        # Reload search comparison on live index (clear cache implicitly via fresh read)
-        q_res_1 = search_faiss("budget allocation Q3 invoice", top_k=2, vector_index_dir=tmp_idx_dir, chunks_override=iso_deleted)
-        q_res_2 = search_faiss("budget allocation Q3 invoice", top_k=2, vector_index_dir=tmp_idx_dir, chunks_override=iso_deleted)
-
-        checks["10_multiple_documents_coexist"] = (
-            r_add["total_indexed_chunks"] == 3
-            and len({c["document_id"] for c in mod_map["chunks"].values()}) == 3
-        )
-        checks["11_new_chunks_added"] = (r_add["added_chunks"] == 1 and r_add["embeddings_generated"] == 1)
-        checks["12_unchanged_not_reembedded"] = (
-            r_unchanged["embeddings_generated"] == 0
-            and sync_noop["embeddings_generated"] == 0
-            and sync_noop["unchanged_chunks"] == 1430
-        )
-        checks["13_modified_chunks_replace_old_vectors"] = (
-            r_mod["modified_chunks"] == 1
-            and r_mod["embeddings_generated"] == 1
-            and old_docA_vid != new_docA_vid
-            and str(old_docA_vid) not in mod_map["vectors"]
-            and mod_hits[0]["chunk_id"] == "chk_docA_001"
-        )
-        checks["14_deleted_chunks_removed"] = (
-            r_del["deleted_chunks"] == 1
-            and "chk_docB_001" not in del_map["chunks"]
-            and r_del["total_indexed_vectors"] == 2
-        )
-        checks["15_repeated_sync_no_duplicates"] = (
-            r_del_repeat["embeddings_generated"] == 0
-            and sync_noop["total_indexed_vectors"] == sync_prod["total_indexed_vectors"]
-        )
-        checks["16_save_reload_preserves_results"] = (
-            len(q_res_1) > 0 and q_res_1 == q_res_2
-        )
-
-        # 17. Corrupt a temporary copy of the real production index and rebuild cleanly from PostgreSQL
-        corrupt_dir = Path(tmpdir) / "corrupt_recovery_test"
-        corrupt_dir.mkdir(parents=True, exist_ok=True)
-        for fname in (FAISS_INDEX_FILENAME, MAPPING_FILENAME, MANIFEST_FILENAME):
-            shutil.copy2(live_dir / fname, corrupt_dir / fname)
-        # Overwrite chunks.faiss with invalid garbage bytes
-        (corrupt_dir / FAISS_INDEX_FILENAME).write_bytes(b"CORRUPTED_FAISS_BINARY_HEADER")
-        r_recovered = sync_faiss_index(env_path=env_path, vector_index_dir=corrupt_dir)
-        ok_rec, _rec_msg, loaded_rec = _load_existing_live_index(corrupt_dir, expected_dim=settings["embedding_dimension"])
-        checks["17_corruption_recovered_from_postgres"] = (
-            ok_rec
-            and r_recovered["rebuilt"] is True
-            and loaded_rec["index"].ntotal == loaded_live["index"].ntotal
-            and loaded_rec["manifest"]["total_indexed_chunks"] == 1430
-        )
-        details["isolated_sync_tests"] = {
-            "multi_doc_add": r_add,
-            "modify": r_mod,
-            "delete": r_del,
-            "corruption_rebuild": r_recovered,
-        }
-
-    # Verify Stage 10 source files untouched and measure production disk footprint
-    stage10_unchanged = all(_calculate_sha256(Path(p)) == h for p, h in stage10_hashes_before.items())
-    checks["stage10_source_files_unchanged"] = stage10_unchanged
-
-    index_file_sizes = {
-        fname: (live_dir / fname).stat().st_size
-        for fname in (FAISS_INDEX_FILENAME, MAPPING_FILENAME, MANIFEST_FILENAME)
-        if (live_dir / fname).is_file()
-    }
-    details["production_index_sizes_bytes"] = index_file_sizes
-    details["production_index_total_mb"] = round(sum(index_file_sizes.values()) / (1024 * 1024), 3)
-    details["max_window_wordpieces_observed"] = max_win_wps
-    details["sample_tail_query_hits"] = [
-        {"chunk_id": h["chunk_id"], "score": h["score"], "window": h["matched_window_id"], "pages": h["page_numbers"]}
-        for h in cell_tail_hits[:3]
-    ]
-    details["validation_elapsed_seconds"] = round(time.perf_counter() - t_start, 3)
-    details["rss_memory_mb"] = round(proc.memory_info().rss / (1024 * 1024), 2)
-
-    return {
-        "validated_at": datetime.now(timezone.utc).isoformat(),
-        "stage": "Stage 12.3 Validation",
-        "overall_pass": all(checks.values()),
-        "checks_passed": sum(1 for v in checks.values() if v),
-        "checks_total": len(checks),
-        "checks": checks,
-        "details": details,
-    }
-
-
 if __name__ == "__main__":
     import argparse
 
@@ -3185,6 +3686,8 @@ if __name__ == "__main__":
     elif args.query:
         print(json.dumps(search_faiss(args.query, top_k=args.top_k), indent=2, ensure_ascii=False))
     else:
+        from tests.stage_validators import run_stage12_3_validation
+
         report = run_stage12_3_validation()
         print(json.dumps(report, indent=2, ensure_ascii=False))
         raise SystemExit(0 if report["overall_pass"] else 1)

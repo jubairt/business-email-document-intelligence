@@ -72,6 +72,9 @@ flowchart TD
 ```text
 document-intelligence-system/
 ├── app.py                   # Streamlit UI (email upload, stage tracking, Q&A with fixed top_k=5, optional debug panel)
+├── pages/
+│   └── 1_Page_Level_Validation.py  # Streamlit Page-Level Extraction & Storage Validation Explorer
+├── validation_dashboard_helpers.py # Read-only PostgreSQL/FAISS/artifact integrity helpers for validation UI
 ├── main.py                  # End-to-end orchestrator (process_email_file, ask_question) & FastAPI app (/health, /ask)
 ├── config.py                # Safe .env loading, path resolution & credential redaction
 ├── email_processor.py       # .eml MIME parser, body extractor & multi-format signature/macro/size validator
@@ -80,10 +83,13 @@ document-intelligence-system/
 ├── orientation_pilot.py     # 4-way (0/90/180/270 deg) OpenCV + RapidOCR polarity orientation detection
 ├── region_assessor.py       # Layout region grouping & 7-dimension quality gate (ACCEPT/GEMINI_REQUIRED/HUMAN_REVIEW)
 ├── gemini_vision.py         # Multi-key Gemini Vision extractor with 503 retry & stop-on-429 policy
+├── matrix_geometry.py       # OpenCV geometric bar, gridline & legend swatch verification for colour-coded matrices
+├── diagram_extractor.py     # Deterministic diagram, hierarchy, connector, icon & timeline geometry extraction
 ├── chunker.py               # Stage 10 structure-aware chunking (Text, Table, Visual, Unknown)
 ├── database.py              # PostgreSQL schema init, atomic upserts, GIN FTS & batch context queries
 ├── search.py                # MiniLM embeddings, FAISS IndexIDMap2 sync, metadata intent, query expansion, RRF & context expansion
 ├── answer.py                # Evidence bundling, Gemini grounded QA, Decimal math, claim/conflict validator & citation formatting
+├── tests/                   # Structured unittest suite (unit/, integration/, regression/)
 ├── verify_stage2.py         # Stage 2 EML extraction & SHA-256 verification script
 ├── requirements.txt         # Verified Python runtime dependencies
 ├── .env.example             # Sample environment configuration (no real secrets)
@@ -193,6 +199,21 @@ When running `uvicorn main:app --host 127.0.0.1 --port 8000`, two endpoints are 
 
 ## 14. Testing
 
+Run the unit and unseen-document generalisation suite (`unittest`):
+```powershell
+python -m unittest discover -s tests/unit -p "test_*.py" -v
+```
+
+Run the reference-document & phase regression suite (`unittest`):
+```powershell
+python -m unittest discover -s tests/regression -p "test_*.py" -v
+```
+
+Run the DB-free `pytest`-style integration tests (`test_table_row_disambiguation.py` and `test_table_row_hybrid_retrieval.py` use `pytest` functions rather than `unittest.TestCase`):
+```powershell
+pytest tests/integration/test_table_row_disambiguation.py tests/integration/test_table_row_hybrid_retrieval.py -v
+```
+
 Verify individual modules safely:
 ```powershell
 # Stage 2: EML parsing, attachment extraction & SHA-256 check (requires reference_docs fixtures)
@@ -201,8 +222,8 @@ python verify_stage2.py
 # Stage 3: Windows Defender CLI & simulated scan classification tests
 python security.py
 
-# Stage 8A.6: Simulated Gemini 503 retry & 429 quota-stop tests (uses mock client; makes 1 models.list key check if --validate-only is used)
-python -c "import gemini_vision; assert gemini_vision.run_simulated_error_tests()"
+# Stage 8A.6: Simulated Gemini 503 retry & 429 quota-stop tests (uses mock client)
+python -c "from tests.stage_validators import run_simulated_error_tests; assert run_simulated_error_tests()"
 ```
 Pipeline validation commands (note: `--validate` commands below verify and update PostgreSQL, `data/chunks/`, or `data/vector_index/` from local artifacts):
 ```powershell
@@ -213,7 +234,7 @@ python search.py --validate
 
 ## 15. Known Limitations & Planned Phase 2 Improvements
 
-- **Live Uploaded PDFs vs Batch Pipeline:** Live `.eml` PDF uploads in `main.py` run PyMuPDF (native digital pages) or Docling + RapidOCR (scanned `< 30`-char pages), but do **not** yet trigger automatic 4-way `orientation_pilot.py` rotation correction, `region_assessor.py` gating, or `gemini_vision.py` chart reconstruction (planned for Phase 2 M1).
+- **Live Uploaded PDFs vs Batch Pipeline:** Live `.eml` PDF uploads in `main.py` run PyMuPDF (native digital pages) or Docling + RapidOCR (scanned `< 30`-char pages) and support optional runtime Vision (`ENABLE_RUNTIME_VISION=true`, `MAX_VISION_CALLS_PER_DOC=5`, disabled by default) with `matrix_geometry.py` refinement for collapsed matrices.
 - **Unsupported Formats:** Images (`.png`, `.jpg`), archives (`.zip`), legacy binary Office files (`.xls`, `.doc`), `.pptx`, `.msg`, macro-enabled Office files (`.docm`, `.xlsm`), and executables are blocked/skipped and explicitly reported in `unsupported_attachments`.
 - **Retrieval & Verification Scope:** PostgreSQL FTS uses `'english'` stemming only (no unstemmed `'simple'` FTS index for SKUs/codes yet), cross-encoder reranking is not implemented yet, `calculate_with_decimal()` supports `sum`, `difference`, and `percentage_change` (not ratios/averages), and un-cached Excel formulas appear as formula text.
 - **Windows Host Dependency:** `security.py` requires Windows Defender CLI (`MpCmdRun.exe`) on Windows hosts.

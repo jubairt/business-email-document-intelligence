@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 import hashlib
 import json
+import logging
 from pathlib import Path
 import re
 import time
@@ -14,6 +15,9 @@ from psycopg2 import sql
 from psycopg2.extras import Json, execute_values
 
 import config
+
+
+logger = logging.getLogger(__name__)
 
 
 DEFAULT_BATCH_SIZE = 200
@@ -75,6 +79,62 @@ SCHEMA_STATEMENTS = [
     "CREATE INDEX IF NOT EXISTS idx_chunks_source_elements_gin ON chunks USING GIN (source_element_ids);",
     "CREATE INDEX IF NOT EXISTS idx_chunks_quality_status_gin ON chunks USING GIN (quality_status);",
     "CREATE INDEX IF NOT EXISTS idx_chunks_content_fts ON chunks USING GIN (to_tsvector('english', content));",
+    """
+    CREATE TABLE IF NOT EXISTS chunk_override_audit (
+        audit_id BIGSERIAL PRIMARY KEY,
+        chunk_id VARCHAR(128) NOT NULL,
+        document_id VARCHAR(128) NOT NULL,
+        page_numbers INTEGER[] NOT NULL,
+        operation VARCHAR(64) NOT NULL,
+        override_reason TEXT NOT NULL,
+        authorized_by TEXT,
+        previous_quality_status JSONB,
+        previous_content_sha256 VARCHAR(64),
+        new_content_sha256 VARCHAR(64),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_chunk_override_audit_chunk_id ON chunk_override_audit (chunk_id);",
+    "CREATE INDEX IF NOT EXISTS idx_chunk_override_audit_document_id ON chunk_override_audit (document_id);",
+    """
+    CREATE TABLE IF NOT EXISTS table_row_search (
+        row_id VARCHAR(128) PRIMARY KEY,
+        parent_chunk_id VARCHAR(128) NOT NULL REFERENCES chunks(chunk_id) ON DELETE CASCADE,
+        parent_table_id VARCHAR(128) NOT NULL,
+        document_id VARCHAR(128) NOT NULL REFERENCES documents(document_id) ON DELETE CASCADE,
+        page_numbers INTEGER[] NOT NULL,
+        pdf_page_position INTEGER,
+        printed_page_number TEXT,
+        table_title TEXT,
+        section_title TEXT,
+        units TEXT,
+        column_names JSONB NOT NULL DEFAULT '[]'::jsonb,
+        row_order INTEGER NOT NULL,
+        row_label TEXT,
+        row_values JSONB NOT NULL DEFAULT '{}'::jsonb,
+        searchable_text TEXT NOT NULL,
+        source_element_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+        source_references JSONB NOT NULL DEFAULT '{}'::jsonb,
+        relationships JSONB NOT NULL DEFAULT '{}'::jsonb,
+        content_sha256 VARCHAR(64) NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_table_row_search_parent_chunk ON table_row_search (parent_chunk_id);",
+    "CREATE INDEX IF NOT EXISTS idx_table_row_search_document_id ON table_row_search (document_id);",
+    "CREATE INDEX IF NOT EXISTS idx_table_row_search_page_numbers_gin ON table_row_search USING GIN (page_numbers);",
+    "CREATE INDEX IF NOT EXISTS idx_table_row_search_fts ON table_row_search USING GIN (to_tsvector('english', searchable_text));",
+    """
+    ALTER TABLE table_row_search
+    ADD COLUMN IF NOT EXISTS weighted_tsv tsvector
+    GENERATED ALWAYS AS (
+        setweight(to_tsvector('english', coalesce(row_label, '')), 'A') ||
+        setweight(to_tsvector('english', coalesce(table_title, '') || ' ' || coalesce(section_title, '')), 'B') ||
+        setweight(to_tsvector('english', searchable_text), 'C')
+    ) STORED;
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_table_row_search_weighted_tsv ON table_row_search USING GIN (weighted_tsv);",
 ]
 
 
@@ -172,6 +232,25 @@ def validate_chunk_record(chunk):
     if not isinstance(chunk["quality_status"], dict):
         return False, "Field 'quality_status' must be a JSON object."
 
+    # Referential integrity for diagram/visual chunks
+    src_eids = chunk.get("source_element_ids") or []
+    if isinstance(src_eids, list) and len(src_eids) != len(set(str(x) for x in src_eids)):
+        return False, "Field 'source_element_ids' contains duplicate element IDs."
+
+    bboxes = chunk.get("bounding_boxes") or []
+    bb_eids = {str(b["element_id"]) for b in bboxes if isinstance(b, dict) and b.get("element_id")}
+    if bb_eids:
+        if len(bb_eids) != sum(1 for b in bboxes if isinstance(b, dict) and b.get("element_id")):
+            return False, "Field 'bounding_boxes' contains duplicate element_id values."
+        rels = chunk.get("relationships") or {}
+        for edge in (rels.get("visual_edges") or []):
+            if not isinstance(edge, dict):
+                continue
+            for end_key in ("source_id", "target_id"):
+                end_val = edge.get(end_key)
+                if end_val is not None and str(end_val) not in bb_eids:
+                    return False, f"Relationship {end_key}='{end_val}' does not reference a valid element_id."
+
     return True, None
 
 
@@ -242,7 +321,7 @@ def _chunk_to_tuple(ch):
     )
 
 
-CHUNK_UPSERT_SQL = """
+_CHUNK_UPSERT_BASE = """
     INSERT INTO chunks (
         chunk_id, parent_id, document_id, content_type, chunk_type,
         content, wordpiece_count, section_title, section_path, page_numbers,
@@ -267,8 +346,123 @@ CHUNK_UPSERT_SQL = """
         quality_status = EXCLUDED.quality_status,
         extraction_provenance = EXCLUDED.extraction_provenance,
         chunking_version = EXCLUDED.chunking_version,
-        updated_at = NOW();
-"""
+        updated_at = NOW()"""
+
+# Default upsert SQL physically blocks overwriting human_verified=true rows at the SQL layer.
+CHUNK_UPSERT_SQL = (
+    _CHUNK_UPSERT_BASE
+    + "\n    WHERE COALESCE((chunks.quality_status->>'human_verified')::boolean, false) = false;\n"
+)
+
+# Explicit override SQL is used ONLY when allow_verified_override=True with a logged audit trail.
+CHUNK_UPSERT_OVERRIDE_SQL = _CHUNK_UPSERT_BASE + ";\n"
+
+
+def _sha256_text(text):
+    """Return SHA-256 hex digest of a text string (or None if None)."""
+    if text is None:
+        return None
+    return hashlib.sha256(str(text).encode("utf-8")).hexdigest()
+
+
+def _validate_override_args(allow_verified_override, override_reason):
+    """Require an explicit, non-empty reason whenever verified-record override is requested."""
+    if allow_verified_override and not str(override_reason or "").strip():
+        raise ValueError("allow_verified_override=True requires a non-empty override_reason.")
+
+
+def _fetch_verified_chunks_for_update(cur, chunk_ids):
+    """Lock and return existing human_verified=true rows matching chunk_ids."""
+    if not chunk_ids:
+        return {}
+    cur.execute(
+        """
+        SELECT chunk_id, document_id, page_numbers, quality_status, content
+        FROM chunks
+        WHERE chunk_id = ANY(%s::varchar[])
+          AND COALESCE((quality_status->>'human_verified')::boolean, false) = true
+        FOR UPDATE;
+        """,
+        ([str(cid) for cid in chunk_ids],),
+    )
+    rows = {}
+    for cid, doc_id, pages, qstatus, content in cur.fetchall():
+        rows[cid] = {
+            "chunk_id": cid,
+            "document_id": doc_id,
+            "page_numbers": pages,
+            "quality_status": qstatus,
+            "content": content,
+        }
+    return rows
+
+
+def _record_override_audit(cur, existing_row, new_content, operation, override_reason, authorized_by):
+    """Insert an append-only audit record for an authorized override of a human-verified chunk."""
+    cur.execute(
+        """
+        INSERT INTO chunk_override_audit (
+            chunk_id, document_id, page_numbers, operation,
+            override_reason, authorized_by, previous_quality_status,
+            previous_content_sha256, new_content_sha256
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s);
+        """,
+        (
+            existing_row["chunk_id"],
+            existing_row["document_id"],
+            existing_row["page_numbers"],
+            str(operation),
+            str(override_reason).strip(),
+            str(authorized_by).strip() if authorized_by else None,
+            Json(existing_row.get("quality_status") or {}),
+            _sha256_text(existing_row.get("content")),
+            _sha256_text(new_content),
+        ),
+    )
+
+
+def _filter_or_audit_batch(cur, batch, operation, allow_verified_override, override_reason, authorized_by):
+    """Protect human_verified=true chunks from overwrite or record an authorized override audit trail."""
+    verified_map = _fetch_verified_chunks_for_update(cur, [ch["chunk_id"] for ch in batch])
+    if not verified_map:
+        return batch, [], []
+
+    if not allow_verified_override:
+        allowed = []
+        blocked_ids = []
+        for ch in batch:
+            cid = str(ch["chunk_id"])
+            if cid in verified_map:
+                existing = verified_map[cid]
+                blocked_ids.append(cid)
+                logger.warning(
+                    "Blocked automatic overwrite of human-verified chunk_id=%s (document_id=%s, pages=%s, operation=%s)",
+                    cid,
+                    existing["document_id"],
+                    existing["page_numbers"],
+                    operation,
+                )
+            else:
+                allowed.append(ch)
+        return allowed, blocked_ids, []
+
+    overridden_ids = []
+    for ch in batch:
+        cid = str(ch["chunk_id"])
+        if cid in verified_map:
+            existing = verified_map[cid]
+            _record_override_audit(cur, existing, ch.get("content"), operation, override_reason, authorized_by)
+            overridden_ids.append(cid)
+            logger.info(
+                "Authorized override of human-verified chunk_id=%s (document_id=%s, pages=%s, operation=%s, reason=%s)",
+                cid,
+                existing["document_id"],
+                existing["page_numbers"],
+                operation,
+                str(override_reason).strip(),
+            )
+    return batch, [], overridden_ids
 
 
 def _build_document_record(chunks, canonical_index_path=None):
@@ -350,8 +544,50 @@ def find_document_by_source_hash(source_hash, env_path=None, conn=None):
             active_conn.close()
 
 
-def ingest_document_chunks(doc_row, chunks, batch_size=DEFAULT_BATCH_SIZE, env_path=None):
-    """Validate and store a single document plus its chunks in PostgreSQL without touching existing records."""
+def get_document_status_summary(document_id, env_path=None, conn=None):
+    """Return document metadata and actual stored chunk count for safe recovery checks."""
+    clean_id = str(document_id or "").strip()
+    if not clean_id:
+        return None
+    owns_conn = conn is None
+    active_conn = conn if conn is not None else get_connection(env_path=env_path)
+    try:
+        with active_conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    d.document_id,
+                    d.original_filename,
+                    d.document_type,
+                    d.metadata,
+                    (SELECT COUNT(*) FROM chunks c WHERE c.document_id = d.document_id) AS chunk_count
+                FROM documents d
+                WHERE d.document_id = %s
+                LIMIT 1;
+                """,
+                (clean_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return None
+            cols = [d[0] for d in cur.description]
+            return dict(zip(cols, row))
+    finally:
+        if owns_conn:
+            active_conn.close()
+
+
+def ingest_document_chunks(
+    doc_row,
+    chunks,
+    batch_size=DEFAULT_BATCH_SIZE,
+    env_path=None,
+    allow_verified_override=False,
+    override_reason=None,
+    authorized_by=None,
+):
+    """Validate and store a single document plus its chunks in PostgreSQL without overwriting human-verified records."""
+    _validate_override_args(allow_verified_override, override_reason)
     if not isinstance(doc_row, dict) or not str(doc_row.get("document_id") or "").strip():
         raise ValueError("Invalid doc_row: missing document_id.")
 
@@ -374,6 +610,9 @@ def ingest_document_chunks(doc_row, chunks, batch_size=DEFAULT_BATCH_SIZE, env_p
     ensure_database_exists(env_path=env_path)
     conn = get_connection(env_path=env_path)
     chunks_upserted = 0
+    protected_chunk_ids = []
+    overridden_chunk_ids = []
+    upsert_sql = CHUNK_UPSERT_OVERRIDE_SQL if allow_verified_override else CHUNK_UPSERT_SQL
     try:
         initialize_schema(conn)
         with conn:
@@ -381,15 +620,30 @@ def ingest_document_chunks(doc_row, chunks, batch_size=DEFAULT_BATCH_SIZE, env_p
                 _upsert_document_row(cur, doc_row)
                 for start in range(0, len(valid_chunks), batch_size):
                     batch = valid_chunks[start : start + batch_size]
-                    tuples = [_chunk_to_tuple(ch) for ch in batch]
-                    execute_values(cur, CHUNK_UPSERT_SQL, tuples, page_size=batch_size)
-                    chunks_upserted += len(batch)
+                    allowed_batch, blocked_ids, overridden_ids = _filter_or_audit_batch(
+                        cur,
+                        batch,
+                        "ingest_document_chunks",
+                        allow_verified_override,
+                        override_reason,
+                        authorized_by,
+                    )
+                    protected_chunk_ids.extend(blocked_ids)
+                    overridden_chunk_ids.extend(overridden_ids)
+                    if allowed_batch:
+                        tuples = [_chunk_to_tuple(ch) for ch in allowed_batch]
+                        execute_values(cur, upsert_sql, tuples, page_size=batch_size)
+                        chunks_upserted += len(allowed_batch)
     finally:
         conn.close()
 
     return {
         "document_id": doc_row["document_id"],
         "chunks_upserted": chunks_upserted,
+        "protected_skipped_count": len(protected_chunk_ids),
+        "protected_chunk_ids": protected_chunk_ids,
+        "overridden_verified_count": len(overridden_chunk_ids),
+        "overridden_chunk_ids": overridden_chunk_ids,
         "failed_records_count": len(failed_records),
         "failed_records": failed_records,
     }
@@ -400,8 +654,12 @@ def ingest_chunks(
     canonical_index_path=None,
     batch_size=DEFAULT_BATCH_SIZE,
     env_path=None,
+    allow_verified_override=False,
+    override_reason=None,
+    authorized_by=None,
 ):
-    """Validate and idempotently ingest Stage 10 chunks into PostgreSQL in sensible batches."""
+    """Validate and idempotently ingest Stage 10 chunks into PostgreSQL while protecting human-verified records."""
+    _validate_override_args(allow_verified_override, override_reason)
     proc = psutil.Process()
     t0 = time.perf_counter()
     settings = config.load_env_settings(env_path=env_path)
@@ -436,6 +694,9 @@ def ingest_chunks(
     conn = get_connection(env_path=env_path)
     chunks_upserted = 0
     docs_upserted = 0
+    protected_chunk_ids = []
+    overridden_chunk_ids = []
+    upsert_sql = CHUNK_UPSERT_OVERRIDE_SQL if allow_verified_override else CHUNK_UPSERT_SQL
     try:
         initialize_schema(conn)
 
@@ -449,20 +710,42 @@ def ingest_chunks(
         # Insert/update chunks in bounded transactions to keep RAM & lock duration modest
         for start in range(0, len(valid_chunks), batch_size):
             batch = valid_chunks[start : start + batch_size]
-            tuples = [_chunk_to_tuple(ch) for ch in batch]
             try:
                 with conn:
                     with conn.cursor() as cur:
-                        execute_values(cur, CHUNK_UPSERT_SQL, tuples, page_size=batch_size)
-                chunks_upserted += len(batch)
+                        allowed_batch, blocked_ids, overridden_ids = _filter_or_audit_batch(
+                            cur,
+                            batch,
+                            "ingest_chunks",
+                            allow_verified_override,
+                            override_reason,
+                            authorized_by,
+                        )
+                        if allowed_batch:
+                            tuples = [_chunk_to_tuple(ch) for ch in allowed_batch]
+                            execute_values(cur, upsert_sql, tuples, page_size=batch_size)
+                            chunks_upserted += len(allowed_batch)
+                        protected_chunk_ids.extend(blocked_ids)
+                        overridden_chunk_ids.extend(overridden_ids)
             except Exception as batch_exc:
                 # Fall back to single-row isolated transactions for this failed batch so valid rows still succeed
                 for row_idx, ch in enumerate(batch):
                     try:
                         with conn:
                             with conn.cursor() as cur:
-                                execute_values(cur, CHUNK_UPSERT_SQL, [_chunk_to_tuple(ch)], page_size=1)
-                        chunks_upserted += 1
+                                allowed_single, blocked_single, overridden_single = _filter_or_audit_batch(
+                                    cur,
+                                    [ch],
+                                    "ingest_chunks",
+                                    allow_verified_override,
+                                    override_reason,
+                                    authorized_by,
+                                )
+                                if allowed_single:
+                                    execute_values(cur, upsert_sql, [_chunk_to_tuple(ch)], page_size=1)
+                                    chunks_upserted += 1
+                                protected_chunk_ids.extend(blocked_single)
+                                overridden_chunk_ids.extend(overridden_single)
                     except Exception as row_exc:
                         failed_records.append({
                             "index": start + row_idx,
@@ -477,6 +760,10 @@ def ingest_chunks(
         "chunks_input_count": len(raw_chunks),
         "documents_upserted": docs_upserted,
         "chunks_upserted": chunks_upserted,
+        "protected_skipped_count": len(protected_chunk_ids),
+        "protected_chunk_ids": protected_chunk_ids,
+        "overridden_verified_count": len(overridden_chunk_ids),
+        "overridden_chunk_ids": overridden_chunk_ids,
         "failed_records_count": len(failed_records),
         "failed_records": failed_records,
         "elapsed_seconds": round(time.perf_counter() - t0, 3),
@@ -484,8 +771,17 @@ def ingest_chunks(
     }
 
 
-def update_chunks_for_pages(document_id, target_pages, updated_chunks, env_path=None):
-    """Atomically replace chunks belonging to target_pages without deleting unrelated chunks."""
+def update_chunks_for_pages(
+    document_id,
+    target_pages,
+    updated_chunks,
+    env_path=None,
+    allow_verified_override=False,
+    override_reason=None,
+    authorized_by=None,
+):
+    """Atomically replace unverified chunks belonging to target_pages while protecting human-verified chunks."""
+    _validate_override_args(allow_verified_override, override_reason)
     if not target_pages:
         raise ValueError("target_pages must be a non-empty list of physical page numbers.")
 
@@ -498,43 +794,153 @@ def update_chunks_for_pages(document_id, target_pages, updated_chunks, env_path=
         valid_updates.append(ch)
 
     new_ids = [str(ch["chunk_id"]) for ch in valid_updates]
+    upsert_sql = CHUNK_UPSERT_OVERRIDE_SQL if allow_verified_override else CHUNK_UPSERT_SQL
     conn = get_connection(env_path=env_path)
+    protected_chunk_ids = []
+    overridden_chunk_ids = []
+    deleted_stale = 0
+    upserted_count = 0
     try:
+        initialize_schema(conn)
         with conn:
             with conn.cursor() as cur:
-                # Delete stale chunks ONLY for this document & target_pages that are not in new_ids
+                # Lock all existing human-verified chunks on target_pages
+                cur.execute(
+                    """
+                    SELECT chunk_id, document_id, page_numbers, quality_status, content
+                    FROM chunks
+                    WHERE document_id = %s
+                      AND page_numbers && %s::int[]
+                      AND COALESCE((quality_status->>'human_verified')::boolean, false) = true
+                    FOR UPDATE;
+                    """,
+                    (document_id, target_list),
+                )
+                verified_on_pages = {
+                    row[0]: {
+                        "chunk_id": row[0],
+                        "document_id": row[1],
+                        "page_numbers": row[2],
+                        "quality_status": row[3],
+                        "content": row[4],
+                    }
+                    for row in cur.fetchall()
+                }
+
+                # Handle stale deletions (never delete verified chunks unless allow_verified_override=True)
                 if new_ids:
-                    cur.execute(
-                        """
-                        DELETE FROM chunks
-                        WHERE document_id = %s
-                          AND page_numbers && %s::int[]
-                          AND NOT (chunk_id = ANY(%s::varchar[]));
-                        """,
-                        (document_id, target_list, new_ids),
-                    )
-                    deleted_stale = cur.rowcount
-                    execute_values(
+                    stale_verified = [cid for cid in verified_on_pages if cid not in new_ids]
+                    if not allow_verified_override:
+                        for cid in stale_verified:
+                            logger.warning(
+                                "Blocked deletion of human-verified chunk_id=%s (document_id=%s, pages=%s, operation=update_chunks_for_pages)",
+                                cid,
+                                document_id,
+                                target_list,
+                            )
+                            protected_chunk_ids.append(cid)
+                        cur.execute(
+                            """
+                            DELETE FROM chunks
+                            WHERE document_id = %s
+                              AND page_numbers && %s::int[]
+                              AND NOT (chunk_id = ANY(%s::varchar[]))
+                              AND COALESCE((quality_status->>'human_verified')::boolean, false) = false;
+                            """,
+                            (document_id, target_list, new_ids),
+                        )
+                        deleted_stale = cur.rowcount
+                    else:
+                        for cid in stale_verified:
+                            _record_override_audit(
+                                cur,
+                                verified_on_pages[cid],
+                                None,
+                                "update_chunks_for_pages_delete",
+                                override_reason,
+                                authorized_by,
+                            )
+                            overridden_chunk_ids.append(cid)
+                        cur.execute(
+                            """
+                            DELETE FROM chunks
+                            WHERE document_id = %s
+                              AND page_numbers && %s::int[]
+                              AND NOT (chunk_id = ANY(%s::varchar[]));
+                            """,
+                            (document_id, target_list, new_ids),
+                        )
+                        deleted_stale = cur.rowcount
+
+                    allowed_updates, blocked_ids, overridden_upd_ids = _filter_or_audit_batch(
                         cur,
-                        CHUNK_UPSERT_SQL,
-                        [_chunk_to_tuple(ch) for ch in valid_updates],
-                        page_size=200,
+                        valid_updates,
+                        "update_chunks_for_pages",
+                        allow_verified_override,
+                        override_reason,
+                        authorized_by,
                     )
+                    for cid in blocked_ids:
+                        if cid not in protected_chunk_ids:
+                            protected_chunk_ids.append(cid)
+                    overridden_chunk_ids.extend(overridden_upd_ids)
+                    if allowed_updates:
+                        execute_values(
+                            cur,
+                            upsert_sql,
+                            [_chunk_to_tuple(ch) for ch in allowed_updates],
+                            page_size=200,
+                        )
+                        upserted_count = len(allowed_updates)
                 else:
-                    cur.execute(
-                        """
-                        DELETE FROM chunks
-                        WHERE document_id = %s
-                          AND page_numbers && %s::int[];
-                        """,
-                        (document_id, target_list),
-                    )
-                    deleted_stale = cur.rowcount
+                    if not allow_verified_override:
+                        for cid in verified_on_pages:
+                            logger.warning(
+                                "Blocked deletion of human-verified chunk_id=%s (document_id=%s, pages=%s, operation=update_chunks_for_pages)",
+                                cid,
+                                document_id,
+                                target_list,
+                            )
+                            protected_chunk_ids.append(cid)
+                        cur.execute(
+                            """
+                            DELETE FROM chunks
+                            WHERE document_id = %s
+                              AND page_numbers && %s::int[]
+                              AND COALESCE((quality_status->>'human_verified')::boolean, false) = false;
+                            """,
+                            (document_id, target_list),
+                        )
+                        deleted_stale = cur.rowcount
+                    else:
+                        for cid, existing in verified_on_pages.items():
+                            _record_override_audit(
+                                cur,
+                                existing,
+                                None,
+                                "update_chunks_for_pages_delete",
+                                override_reason,
+                                authorized_by,
+                            )
+                            overridden_chunk_ids.append(cid)
+                        cur.execute(
+                            """
+                            DELETE FROM chunks
+                            WHERE document_id = %s
+                              AND page_numbers && %s::int[];
+                            """,
+                            (document_id, target_list),
+                        )
+                        deleted_stale = cur.rowcount
         return {
             "document_id": document_id,
             "target_pages": target_list,
             "deleted_stale_count": deleted_stale,
-            "upserted_count": len(valid_updates),
+            "upserted_count": upserted_count,
+            "protected_skipped_count": len(protected_chunk_ids),
+            "protected_chunk_ids": protected_chunk_ids,
+            "overridden_verified_count": len(overridden_chunk_ids),
+            "overridden_chunk_ids": overridden_chunk_ids,
         }
     finally:
         conn.close()
@@ -944,222 +1350,498 @@ def fetch_email_thread_chunks(exclude_document_ids=None, limit=100, env_path=Non
             active_conn.close()
 
 
-def run_stage11_validation(env_path=None):
-    """Execute scoped Stage 11 validation checks for Financial.pdf plus global database integrity checks."""
-    settings = config.load_env_settings(env_path=env_path)
-    chunks_dir = settings["chunks_dir"]
-    stage10_files = [
-        chunks_dir / "all_chunks.json",
-        chunks_dir / "source_to_chunk_index.json",
-        chunks_dir / "stage10_chunking_summary.json",
-        chunks_dir / "stage10_validation_report.json",
-    ]
-    hashes_before = {str(p): _calculate_sha256(p) for p in stage10_files if p.is_file()}
+TABLE_ROW_UPSERT_SQL = """
+INSERT INTO table_row_search (
+    row_id, parent_chunk_id, parent_table_id, document_id,
+    page_numbers, pdf_page_position, printed_page_number,
+    table_title, section_title, units, column_names,
+    row_order, row_label, row_values, searchable_text,
+    source_element_ids, source_references, relationships, content_sha256
+) VALUES %s
+ON CONFLICT (row_id) DO UPDATE SET
+    parent_chunk_id = EXCLUDED.parent_chunk_id,
+    parent_table_id = EXCLUDED.parent_table_id,
+    document_id = EXCLUDED.document_id,
+    page_numbers = EXCLUDED.page_numbers,
+    pdf_page_position = EXCLUDED.pdf_page_position,
+    printed_page_number = EXCLUDED.printed_page_number,
+    table_title = EXCLUDED.table_title,
+    section_title = EXCLUDED.section_title,
+    units = EXCLUDED.units,
+    column_names = EXCLUDED.column_names,
+    row_order = EXCLUDED.row_order,
+    row_label = EXCLUDED.row_label,
+    row_values = EXCLUDED.row_values,
+    searchable_text = EXCLUDED.searchable_text,
+    source_element_ids = EXCLUDED.source_element_ids,
+    source_references = EXCLUDED.source_references,
+    relationships = EXCLUDED.relationships,
+    content_sha256 = EXCLUDED.content_sha256,
+    updated_at = NOW();
+"""
 
-    raw_chunks = json.loads((chunks_dir / "all_chunks.json").read_text(encoding="utf-8"))["chunks"]
-    expected_count = len(raw_chunks)
-    target_doc = raw_chunks[0]["document_id"]
-    by_id_json = {c["chunk_id"]: c for c in raw_chunks}
 
-    checks = {}
-    details = {"scoped_document_id": target_doc}
+def _parse_table_chunk_rows(content_text, headers_hint=None):
+    """Parse structured row entries from a formatted table chunk without inventing missing values."""
+    lines = [ln.rstrip() for ln in str(content_text or "").splitlines() if ln.strip()]
+    table_title = None
+    units = None
+    cols = list(headers_hint) if headers_hint else []
+    context_note = None
+    cont_note = None
+    in_rows = False
+    parsed_rows = []
 
-    # 1 & 2. Connection & Schema initialization
-    ensure_database_exists(env_path=env_path)
-    conn = get_connection(env_path=env_path)
-    initialize_schema(conn)
-    checks["1_connection_succeeds"] = True
-    checks["2_schema_init_succeeds"] = True
-
-    try:
-        with conn.cursor() as cur:
-            cur.execute("SELECT COUNT(*) FROM chunks WHERE document_id <> %s;", (target_doc,))
-            other_docs_chunks_before = cur.fetchone()[0]
-
-        # 3 & 4. Initial ingestion (idempotent upsert scoped to Stage 11 Financial.pdf chunks)
-        ing1 = ingest_chunks(env_path=env_path)
-        details["initial_ingestion"] = ing1
-
-        with conn.cursor() as cur:
-            # Global document & chunk counts plus scoped Stage 11 document check
-            cur.execute("SELECT COUNT(*), COUNT(DISTINCT document_id) FROM documents;")
-            doc_total, doc_distinct = cur.fetchone()
-            cur.execute("SELECT COUNT(*) FROM documents WHERE document_id = %s;", (target_doc,))
-            target_doc_exists = cur.fetchone()[0]
-
-            cur.execute("SELECT COUNT(*), COUNT(DISTINCT chunk_id) FROM chunks;")
-            chk_global_1, chk_global_distinct_1 = cur.fetchone()
-            cur.execute("SELECT COUNT(*), COUNT(DISTINCT chunk_id) FROM chunks WHERE document_id = %s;", (target_doc,))
-            chk_scoped_total, chk_scoped_distinct = cur.fetchone()
-            cur.execute("SELECT COUNT(*) FROM chunks WHERE document_id <> %s;", (target_doc,))
-            other_docs_chunks_mid = cur.fetchone()[0]
-
-            # Global integrity checks (never hardcoding total chunk count)
-            cur.execute(
-                "SELECT COUNT(*) FROM chunks c LEFT JOIN documents d ON c.document_id = d.document_id WHERE d.document_id IS NULL;"
-            )
-            orphan_chunks = cur.fetchone()[0]
-            cur.execute(
-                "SELECT COUNT(*) FROM chunks WHERE content IS NULL OR length(trim(content)) = 0 OR array_length(page_numbers, 1) IS NULL;"
-            )
-            invalid_required_fields = cur.fetchone()[0]
-
-            checks["3_documents_registered"] = (target_doc_exists == 1 and doc_total >= 1 and doc_total == doc_distinct)
-            checks["4_all_chunks_ingested"] = (chk_scoped_total == expected_count and chk_scoped_distinct == expected_count)
-            checks["5_no_duplicate_chunk_ids"] = (chk_global_1 == chk_global_distinct_1)
-            checks["global_no_orphan_chunks"] = (orphan_chunks == 0)
-            checks["global_valid_chunk_fields"] = (invalid_required_fields == 0)
-            checks["global_unrelated_docs_preserved"] = (other_docs_chunks_mid == other_docs_chunks_before)
-
-            # 6, 7, 8, 9, 10, 11, 16, 17. Content, JSONB, parent-child, source-to-chunk, pages, status preservation (scoped to target_doc)
-            cur.execute(
-                """
-                SELECT chunk_id, parent_id, content, section_path, page_numbers,
-                       source_element_ids, source_references, bounding_boxes,
-                       relationships, quality_status, extraction_provenance
-                FROM chunks
-                WHERE document_id = %s;
-                """,
-                (target_doc,),
-            )
-            db_rows = cur.fetchall()
-            content_mismatches = 0
-            jsonb_mismatches = 0
-            status_mismatches = 0
-            page_ref_mismatches = 0
-            max_len_db = 0
-
-            for cid, pid, content, spath, pnums, seids, srefs, bbs, rels, qst, prov in db_rows:
-                max_len_db = max(max_len_db, len(content))
-                orig = by_id_json.get(cid)
-                if orig is None:
-                    content_mismatches += 1
-                    continue
-                if content != orig["content"]:
-                    content_mismatches += 1
-                if pid != orig["parent_id"] or spath != orig["section_path"] or rels != orig["relationships"]:
-                    jsonb_mismatches += 1
-                if seids != orig["source_element_ids"] or srefs != orig["source_references"] or bbs != orig["bounding_boxes"]:
-                    jsonb_mismatches += 1
-                if pnums != orig["page_numbers"]:
-                    page_ref_mismatches += 1
-                if qst != orig["quality_status"] or prov != orig["extraction_provenance"]:
-                    status_mismatches += 1
-
-            # Check longest Stage 10 chunk stored verbatim without truncation
-            longest_json = max(raw_chunks, key=lambda c: len(c["content"]))
-            cur.execute("SELECT length(content), content = %s FROM chunks WHERE chunk_id = %s;", (longest_json["content"], longest_json["chunk_id"]))
-            longest_res = cur.fetchone()
-            checks["6_complete_content_preserved"] = (content_mismatches == 0)
-            checks["7_jsonb_metadata_exact"] = (jsonb_mismatches == 0)
-            checks["8_parent_child_preserved"] = (jsonb_mismatches == 0)
-            checks["9_source_to_chunk_preserved"] = (jsonb_mismatches == 0)
-            checks["10_page_references_preserved"] = (page_ref_mismatches == 0)
-            checks["11_partial_and_needs_review_unchanged"] = (status_mismatches == 0)
-            checks["16_records_match_original_json"] = (content_mismatches == 0 and jsonb_mismatches == 0 and status_mismatches == 0)
-            checks["17_long_table_visual_not_truncated"] = bool(longest_res and longest_res[1] is True)
-            details["longest_chunk_chars_verified"] = {"chunk_id": longest_json["chunk_id"], "chars": len(longest_json["content"])}
-
-            # Verify source_element_ids GIN lookup works
-            cur.execute("SELECT COUNT(*) FROM chunks WHERE source_element_ids @> %s::jsonb;", (Json(["p144_tbl_000"]),))
-            details["source_element_lookup_p144_tbl_000"] = cur.fetchone()[0]
-
-            # 12. Full-text search test
-            fts_hits = search_chunks_full_text("Treasury liabilities net expenditure", limit=5, env_path=env_path)
-            checks["12_full_text_search_returns_results"] = (len(fts_hits) > 0)
-            details["fts_sample_hits"] = [
-                {"chunk_id": h["chunk_id"], "content_type": h["content_type"], "page_numbers": h["page_numbers"], "rank": float(h["rank_score"])}
-                for h in fts_hits
-            ]
-
-            # 13. Idempotency re-run test
-            ing2 = ingest_chunks(env_path=env_path)
-            cur.execute("SELECT COUNT(*), COUNT(DISTINCT chunk_id) FROM chunks WHERE document_id = %s;", (target_doc,))
-            chk_scoped_2, chk_scoped_distinct_2 = cur.fetchone()
-            cur.execute("SELECT COUNT(*), COUNT(DISTINCT chunk_id) FROM chunks;")
-            chk_global_2, chk_global_distinct_2 = cur.fetchone()
-            checks["13_rerun_idempotent_no_duplicates"] = (
-                chk_scoped_2 == expected_count
-                and chk_scoped_2 == chk_scoped_distinct_2
-                and chk_global_2 == chk_global_1
-                and chk_global_2 == chk_global_distinct_2
-            )
-            details["idempotent_rerun"] = ing2
-            details["global_documents_count"] = doc_total
-            details["global_chunks_count"] = chk_global_2
-            details["scoped_chunks_count"] = chk_scoped_2
-
-            # 14. Selective update/regeneration on one target page leaves unrelated pages & unrelated documents untouched
-            p20_orig = [c for c in raw_chunks if c["page_numbers"] == [20]]
-            upd_res = update_chunks_for_pages(target_doc, [20], p20_orig, env_path=env_path)
-            cur.execute(
-                "SELECT COUNT(*) FROM chunks WHERE document_id = %s AND NOT (page_numbers && ARRAY[20]::int[]);",
-                (target_doc,),
-            )
-            unrelated_after = cur.fetchone()[0]
-            cur.execute("SELECT COUNT(*) FROM chunks WHERE document_id <> %s;", (target_doc,))
-            other_docs_chunks_after = cur.fetchone()[0]
-            expected_unrelated = len([c for c in raw_chunks if 20 not in c["page_numbers"]])
-            checks["14_update_selected_pages_preserves_unrelated"] = (
-                unrelated_after == expected_unrelated
-                and upd_res["deleted_stale_count"] == 0
-                and other_docs_chunks_after == other_docs_chunks_before
-            )
-            details["selective_update_test"] = upd_res
-
-            # 15. Verify expected indexes exist
-            cur.execute("SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND tablename IN ('documents', 'chunks');")
-            existing_indexes = {r[0] for r in cur.fetchall()}
-            expected_indexes = {
-                "documents_pkey",
-                "chunks_pkey",
-                "idx_chunks_document_id",
-                "idx_chunks_parent_id",
-                "idx_chunks_content_type",
-                "idx_chunks_chunk_type",
-                "idx_chunks_page_numbers_gin",
-                "idx_chunks_source_elements_gin",
-                "idx_chunks_quality_status_gin",
-                "idx_chunks_content_fts",
-            }
-            checks["15_expected_indexes_exist"] = expected_indexes.issubset(existing_indexes)
-            details["indexes_found"] = sorted(existing_indexes)
-
-        # 18. Failed transaction rollback leaves zero partial records
-        sentinel_id = "__stage11_rollback_test_chunk__"
-        try:
-            with conn:
-                with conn.cursor() as cur:
-                    execute_values(
-                        cur,
-                        CHUNK_UPSERT_SQL,
-                        [_chunk_to_tuple({**raw_chunks[0], "chunk_id": sentinel_id})],
-                        page_size=1,
-                    )
-                    # Deliberate constraint violation (NULL chunk_id) to trigger transaction rollback
-                    cur.execute("INSERT INTO chunks (chunk_id, parent_id, document_id, content_type, chunk_type, content, page_numbers, chunking_version) VALUES (NULL, 'p', %s, 'text', 't', 'x', ARRAY[1], 'v');", (target_doc,))
-        except Exception:
-            pass
-        with conn.cursor() as cur:
-            cur.execute("SELECT COUNT(*) FROM chunks WHERE chunk_id = %s;", (sentinel_id,))
-            rollback_remnant = cur.fetchone()[0]
-        checks["18_failed_transaction_rolls_back"] = (rollback_remnant == 0)
-
-        stage10_unchanged = all(_calculate_sha256(Path(p)) == h for p, h in hashes_before.items())
-        checks["stage10_source_files_unchanged"] = stage10_unchanged
-
-    finally:
-        conn.close()
+    for ln in lines:
+        if ln.startswith("Table Title:"):
+            table_title = ln[len("Table Title:"):].strip() or None
+        elif ln.startswith("Units:"):
+            units = ln[len("Units:"):].strip() or None
+        elif ln.startswith("Context:"):
+            context_note = ln[len("Context:"):].strip() or None
+        elif ln.startswith("Cross-Page Continuation:"):
+            cont_note = ln[len("Cross-Page Continuation:"):].strip() or None
+        elif ln.startswith("Columns:"):
+            if not cols:
+                raw_c = ln[len("Columns:"):].strip()
+                cols = [c.strip() for c in raw_c.split(" | ")]
+        elif ln == "Rows:":
+            in_rows = True
+        elif ln.startswith("Footnotes:"):
+            in_rows = False
+        elif in_rows:
+            m = re.match(r"^\s*(\d+)\.\s+(.*)$", ln)
+            if not m:
+                continue
+            r_num = int(m.group(1))
+            body = m.group(2)
+            # Split strictly on " ; " produced by chunker._format_table_chunk_text
+            pairs = body.split(" ; ")
+            row_vals = {}
+            ordered_vals = []
+            for p_idx, pair in enumerate(pairs):
+                if ": " in pair:
+                    k, v = pair.split(": ", 1)
+                    k = k.strip()
+                    v = v.strip()
+                elif pair.endswith(":"):
+                    k = pair[:-1].strip()
+                    v = ""
+                else:
+                    k = cols[p_idx] if p_idx < len(cols) else f"Col_{p_idx + 1}"
+                    v = pair.strip()
+                if k in row_vals:
+                    k = f"{k} (Col {p_idx + 1})"
+                row_vals[k] = v
+                ordered_vals.append((k, v))
+            if ordered_vals:
+                row_label = ordered_vals[0][1] or None
+                parsed_rows.append((r_num, row_label, row_vals, ordered_vals))
 
     return {
-        "validated_at": datetime.now(timezone.utc).isoformat(),
-        "stage": "Stage 11 Validation",
-        "overall_pass": all(checks.values()),
-        "checks_passed": sum(1 for v in checks.values() if v),
-        "checks_total": len(checks),
-        "checks": checks,
-        "details": details,
+        "table_title": table_title,
+        "units": units,
+        "columns": cols,
+        "context_note": context_note,
+        "continuation_note": cont_note,
+        "rows": parsed_rows,
     }
+
+
+def extract_table_rows_from_chunk(chunk):
+    """Build deterministic searchable row records from one authoritative table chunk.
+
+    Preserves parent_chunk_id, parent_table_id, page references, grouped/repeated headers,
+    units, blank cells (as ''), negative values, percentages, and cross-page metadata.
+    """
+    if not isinstance(chunk, dict) or chunk.get("content_type") != "table":
+        return []
+    cid = str(chunk.get("chunk_id") or "").strip()
+    if not cid:
+        return []
+
+    rels = chunk.get("relationships") if isinstance(chunk.get("relationships"), dict) else {}
+    srefs = chunk.get("source_references") if isinstance(chunk.get("source_references"), dict) else {}
+    headers_hint = rels.get("headers_repeated") if isinstance(rels.get("headers_repeated"), list) else None
+    parsed = _parse_table_chunk_rows(chunk.get("content") or "", headers_hint=headers_hint)
+    if not parsed["rows"]:
+        return []
+
+    parent_table_id = str(chunk.get("parent_id") or cid)
+    doc_id = str(chunk.get("document_id") or "")
+    pg_nums = list(chunk.get("page_numbers") or [])
+    pdf_pg = srefs.get("pdf_page_position")
+    if pdf_pg is None and pg_nums:
+        pdf_pg = int(pg_nums[0])
+    prt_pg = srefs.get("printed_page_number")
+    prt_pg_str = str(prt_pg) if prt_pg is not None else None
+
+    table_title = parsed["table_title"] or chunk.get("section_title")
+    section_title = chunk.get("section_title")
+    units = parsed["units"] or rels.get("units")
+    cols = parsed["columns"]
+    src_eids = list(chunk.get("source_element_ids") or [])
+
+    row_records = []
+    for r_num, row_label, row_vals, ordered_vals in parsed["rows"]:
+        raw_id_str = "|".join([
+            cid,
+            str(r_num),
+            str(row_label or ""),
+            json.dumps(ordered_vals, ensure_ascii=False),
+        ])
+        row_id = "trow_" + hashlib.sha256(raw_id_str.encode("utf-8")).hexdigest()[:16]
+
+        lines = []
+        if row_label:
+            lines.append(f"Row: {row_label}")
+        if table_title:
+            lines.append(f"Table Title: {table_title}")
+        if section_title and section_title != table_title:
+            lines.append(f"Section: {section_title}")
+        if units:
+            lines.append(f"Units: {units}")
+        if parsed["context_note"]:
+            lines.append(f"Context: {parsed['context_note']}")
+        if parsed["continuation_note"]:
+            lines.append(f"Cross-Page Continuation: {parsed['continuation_note']}")
+        for k, v in ordered_vals:
+            if v != "":
+                lines.append(f"{k}: {v}")
+        searchable_text = "\n".join(lines).strip()
+        content_sha = hashlib.sha256(searchable_text.encode("utf-8")).hexdigest()
+
+        row_rels = {
+            "parent_table_index": rels.get("table_index"),
+            "part_index": rels.get("part_index"),
+            "total_parts": rels.get("total_parts"),
+        }
+        for rk in (
+            "grouped_headers",
+            "original_headers",
+            "table_continuation_group_id",
+            "continuation_from_page",
+            "continuation_to_page",
+            "is_continuation",
+            "header_repeated",
+            "source_page_positions",
+            "cross_page_continuation",
+        ):
+            if rk in rels and rels[rk] is not None:
+                row_rels[rk] = rels[rk]
+
+        row_records.append({
+            "row_id": row_id,
+            "parent_chunk_id": cid,
+            "parent_table_id": parent_table_id,
+            "document_id": doc_id,
+            "page_numbers": pg_nums,
+            "pdf_page_position": int(pdf_pg) if pdf_pg is not None else None,
+            "printed_page_number": prt_pg_str,
+            "table_title": table_title,
+            "section_title": section_title,
+            "units": units,
+            "column_names": cols,
+            "row_order": r_num,
+            "row_label": row_label,
+            "row_values": row_vals,
+            "searchable_text": searchable_text,
+            "source_element_ids": src_eids,
+            "source_references": srefs,
+            "relationships": row_rels,
+            "content_sha256": content_sha,
+        })
+    return row_records
+
+
+def sync_table_row_search(document_id=None, env_path=None, conn=None, batch_size=DEFAULT_BATCH_SIZE):
+    """Idempotently extract, upsert, and clean stale rows in table_row_search from authoritative chunks."""
+    own_conn = conn is None
+    db_conn = get_connection(env_path=env_path) if own_conn else conn
+    try:
+        initialize_schema(db_conn)
+        with db_conn:
+            with db_conn.cursor() as cur:
+                if document_id:
+                    cur.execute(
+                        """
+                        SELECT chunk_id, parent_id, document_id, content_type, chunk_type,
+                               content, section_title, page_numbers, source_element_ids,
+                               source_references, relationships
+                        FROM chunks
+                        WHERE content_type = 'table' AND document_id = %s
+                        ORDER BY document_id, chunk_id;
+                        """,
+                        (str(document_id),),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        SELECT chunk_id, parent_id, document_id, content_type, chunk_type,
+                               content, section_title, page_numbers, source_element_ids,
+                               source_references, relationships
+                        FROM chunks
+                        WHERE content_type = 'table'
+                        ORDER BY document_id, chunk_id;
+                        """
+                    )
+                cols_sql = [
+                    "chunk_id", "parent_id", "document_id", "content_type", "chunk_type",
+                    "content", "section_title", "page_numbers", "source_element_ids",
+                    "source_references", "relationships",
+                ]
+                tbl_chunks = [dict(zip(cols_sql, r)) for r in cur.fetchall()]
+
+                all_rows = []
+                for ch in tbl_chunks:
+                    all_rows.extend(extract_table_rows_from_chunk(ch))
+
+                # Determine existing row_ids in scope for stale cleanup
+                if document_id:
+                    cur.execute("SELECT row_id, content_sha256 FROM table_row_search WHERE document_id = %s;", (str(document_id),))
+                else:
+                    cur.execute("SELECT row_id, content_sha256 FROM table_row_search;")
+                existing_map = {r[0]: r[1] for r in cur.fetchall()}
+
+                target_ids = {r["row_id"] for r in all_rows}
+                stale_ids = sorted(set(existing_map.keys()) - target_ids)
+                deleted_count = 0
+                if stale_ids:
+                    cur.execute("DELETE FROM table_row_search WHERE row_id = ANY(%s);", (stale_ids,))
+                    deleted_count = cur.rowcount
+
+                to_upsert = [
+                    r for r in all_rows
+                    if existing_map.get(r["row_id"]) != r["content_sha256"]
+                ]
+                added_count = sum(1 for r in to_upsert if r["row_id"] not in existing_map)
+                modified_count = sum(1 for r in to_upsert if r["row_id"] in existing_map)
+                unchanged_count = len(all_rows) - len(to_upsert)
+
+                if to_upsert:
+                    tuples = [
+                        (
+                            r["row_id"],
+                            r["parent_chunk_id"],
+                            r["parent_table_id"],
+                            r["document_id"],
+                            r["page_numbers"],
+                            r["pdf_page_position"],
+                            r["printed_page_number"],
+                            r["table_title"],
+                            r["section_title"],
+                            r["units"],
+                            Json(r["column_names"]),
+                            r["row_order"],
+                            r["row_label"],
+                            Json(r["row_values"]),
+                            r["searchable_text"],
+                            Json(r["source_element_ids"]),
+                            Json(r["source_references"]),
+                            Json(r["relationships"]),
+                            r["content_sha256"],
+                        )
+                        for r in to_upsert
+                    ]
+                    execute_values(cur, TABLE_ROW_UPSERT_SQL, tuples, page_size=batch_size)
+
+        return {
+            "table_chunks_scanned": len(tbl_chunks),
+            "total_rows": len(all_rows),
+            "added_rows": added_count,
+            "modified_rows": modified_count,
+            "unchanged_rows": unchanged_count,
+            "deleted_stale_rows": deleted_count,
+        }
+    finally:
+        if own_conn:
+            db_conn.close()
+
+
+def fetch_table_rows_for_indexing(document_id=None, env_path=None, conn=None):
+    """Fetch searchable table rows for incremental FAISS indexing."""
+    own_conn = conn is None
+    db_conn = get_connection(env_path=env_path) if own_conn else conn
+    try:
+        with db_conn.cursor() as cur:
+            if document_id:
+                cur.execute(
+                    """
+                    SELECT row_id, parent_chunk_id, parent_table_id, document_id,
+                           page_numbers, pdf_page_position, printed_page_number,
+                           table_title, section_title, row_order, row_label,
+                           row_values, searchable_text, content_sha256
+                    FROM table_row_search
+                    WHERE document_id = %s
+                    ORDER BY document_id, parent_chunk_id, row_order;
+                    """,
+                    (str(document_id),),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT row_id, parent_chunk_id, parent_table_id, document_id,
+                           page_numbers, pdf_page_position, printed_page_number,
+                           table_title, section_title, row_order, row_label,
+                           row_values, searchable_text, content_sha256
+                    FROM table_row_search
+                    ORDER BY document_id, parent_chunk_id, row_order;
+                    """
+                )
+            cols = [
+                "row_id", "parent_chunk_id", "parent_table_id", "document_id",
+                "page_numbers", "pdf_page_position", "printed_page_number",
+                "table_title", "section_title", "row_order", "row_label",
+                "row_values", "searchable_text", "content_sha256",
+            ]
+            return [dict(zip(cols, r)) for r in cur.fetchall()]
+    finally:
+        if own_conn:
+            db_conn.close()
+
+
+def fetch_table_rows_by_ids(row_ids, env_path=None, conn=None):
+    """Hydrate table_row_search records by row_id list."""
+    ids = [str(x) for x in (row_ids or []) if x]
+    if not ids:
+        return {}
+    own_conn = conn is None
+    db_conn = get_connection(env_path=env_path) if own_conn else conn
+    try:
+        with db_conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT row_id, parent_chunk_id, parent_table_id, document_id,
+                       page_numbers, pdf_page_position, printed_page_number,
+                       table_title, section_title, units, column_names,
+                       row_order, row_label, row_values, searchable_text,
+                       source_element_ids, source_references, relationships
+                FROM table_row_search
+                WHERE row_id = ANY(%s);
+                """,
+                (ids,),
+            )
+            cols = [
+                "row_id", "parent_chunk_id", "parent_table_id", "document_id",
+                "page_numbers", "pdf_page_position", "printed_page_number",
+                "table_title", "section_title", "units", "column_names",
+                "row_order", "row_label", "row_values", "searchable_text",
+                "source_element_ids", "source_references", "relationships",
+            ]
+            return {r[0]: dict(zip(cols, r)) for r in cur.fetchall()}
+    finally:
+        if own_conn:
+            db_conn.close()
+
+
+def search_table_rows_fts(
+    query_text,
+    top_k=10,
+    document_id=None,
+    allowed_document_ids=None,
+    env_path=None,
+    conn=None,
+):
+    """Run field-weighted PostgreSQL full-text search over table_row_search.
+
+    Separates 4-digit reporting-year tokens from distinctive content/row tokens and
+    weights row_label ('A') > table_title/section_title ('B') > remaining text ('C')
+    so high-frequency years (e.g. 2024/2025) never drown out rare row labels (e.g. AAA/BBB).
+    """
+    clean_q = str(query_text or "").strip()
+    if not clean_q:
+        return []
+    raw_tokens = re.findall(r"[A-Za-z0-9]{2,}", clean_q)
+    stop = {
+        "the", "and", "for", "was", "were", "what", "how", "much", "many", "who",
+        "are", "with", "from", "that", "this", "which", "about", "into", "under",
+        "did", "does", "has", "have", "had", "been", "being", "its", "their", "our",
+        "percentage", "percent", "value", "amount", "total", "distribution",
+        "invested", "securities", "rated", "consisted", "holdings", "profile",
+        "exposure", "period", "year", "years", "previous", "current", "prior",
+    }
+    year_tokens = []
+    content_tokens = []
+    seen = set()
+    for t in raw_tokens:
+        tl = t.lower()
+        if tl in stop or tl in seen:
+            continue
+        seen.add(tl)
+        if re.fullmatch(r"(?:19|20)\d{2}", t):
+            year_tokens.append(t)
+        else:
+            content_tokens.append(t)
+
+    # Prefer distinctive content tokens for matching; fall back to years only if no content tokens exist
+    match_tokens = content_tokens if content_tokens else year_tokens
+    if not match_tokens:
+        match_tokens = raw_tokens[:8]
+    if not match_tokens:
+        return []
+
+    or_query = " | ".join(match_tokens[:12])
+    # Preserve exact short uppercase codes (e.g., AAA, BBB, NWF) for IDF/exact row_label boost in SQL
+    short_codes = [t for t in content_tokens if t.isupper() and 2 <= len(t) <= 8]
+
+    clauses = ["weighted_tsv @@ to_tsquery('english', %s)"]
+    params = [or_query]
+    if document_id:
+        clauses.append("document_id = %s")
+        params.append(str(document_id))
+    elif allowed_document_ids is not None:
+        clauses.append("document_id = ANY(%s)")
+        params.append([str(d) for d in allowed_document_ids])
+    where_sql = " AND ".join(clauses)
+
+    # Subtle exact-row-label bonus for short distinctive uppercase codes (e.g. AAA/BBB)
+    # and bonus when queried reporting year appears in the row's columns/searchable_text
+    rank_expr = "ts_rank_cd(ARRAY[0.1, 0.25, 0.5, 1.0], weighted_tsv, to_tsquery('english', %s))"
+    exec_params = [or_query]
+    if short_codes:
+        rank_expr = (
+            f"({rank_expr} + CASE WHEN upper(trim(coalesce(row_label, ''))) = ANY(%s) THEN 1.5 ELSE 0.0 END)"
+        )
+        exec_params.append([c.upper() for c in short_codes])
+    if year_tokens:
+        year_or = " | ".join(year_tokens[:4])
+        rank_expr = (
+            f"({rank_expr} + CASE WHEN to_tsvector('english', searchable_text) @@ to_tsquery('english', %s) THEN 0.05 ELSE 0.0 END)"
+        )
+        exec_params.append(year_or)
+
+    sql_q = f"""
+        SELECT row_id, parent_chunk_id, document_id, page_numbers,
+               pdf_page_position, printed_page_number, row_label,
+               {rank_expr} AS rank_score
+        FROM table_row_search
+        WHERE {where_sql}
+        ORDER BY rank_score DESC, row_id ASC
+        LIMIT %s;
+    """
+    exec_params = exec_params + params + [int(top_k)]
+
+    own_conn = conn is None
+    db_conn = get_connection(env_path=env_path) if own_conn else conn
+    try:
+        with db_conn.cursor() as cur:
+            cur.execute(sql_q, exec_params)
+            return [
+                {
+                    "row_id": r[0],
+                    "parent_chunk_id": r[1],
+                    "document_id": r[2],
+                    "page_numbers": r[3],
+                    "pdf_page_position": r[4],
+                    "printed_page_number": r[5],
+                    "row_label": r[6],
+                    "rank_score": float(r[7] or 0.0),
+                }
+                for r in cur.fetchall()
+            ]
+    finally:
+        if own_conn:
+            db_conn.close()
 
 
 if __name__ == "__main__":
@@ -1188,6 +1870,8 @@ if __name__ == "__main__":
     elif args.ingest:
         print(json.dumps(ingest_chunks(), indent=2))
     else:
+        from tests.stage_validators import run_stage11_validation
+
         res = run_stage11_validation()
         print(json.dumps(res, indent=2))
         raise SystemExit(0 if res["overall_pass"] else 1)

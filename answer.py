@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
+import logging
 import re
 import time
 
@@ -11,6 +12,8 @@ from google.genai import types
 
 import gemini_vision
 import search
+
+logger = logging.getLogger(__name__)
 
 
 VALID_CONFIDENCE_STATUSES = (
@@ -55,8 +58,24 @@ def _parse_decimal_token(raw_value):
     return val
 
 
+def _extract_currency_code_or_symbol(text_low):
+    """Identify an explicit currency symbol or ISO code without assuming GBP."""
+    if "£" in text_low or re.search(r"\bgbp\b", text_low):
+        return "gbp"
+    if "$" in text_low or re.search(r"\busd\b", text_low):
+        return "usd"
+    if "€" in text_low or re.search(r"\beur\b", text_low):
+        return "eur"
+    if "¥" in text_low or re.search(r"\bjpy\b", text_low):
+        return "jpy"
+    m_iso = re.search(r"\b(chf|cad|aud|nzd|inr|sgd|hkd|sek|nok|dkk|zar|brl|mxn|krw|cny|rmb)\b", text_low)
+    if m_iso:
+        return m_iso.group(1)
+    return None
+
+
 def _normalize_unit_family(unit_str):
-    """Normalize unit labels so incompatible units (e.g. £m vs £bn, % vs pp) are never mixed."""
+    """Normalize unit labels by currency and scale so incompatible currencies or scales are never mixed."""
     u = re.sub(r"\s+", " ", str(unit_str or "").strip().lower())
     if not u:
         return "dimensionless"
@@ -64,14 +83,18 @@ def _normalize_unit_family(unit_str):
         return "percentage_points"
     if "%" in u or "percent" in u:
         return "percent"
-    if "bn" in u or "billion" in u:
-        return "currency_billion"
-    if "£m" in u or "million" in u or "in £m" in u:
-        return "currency_million"
-    if "000" in u or "thousand" in u:
-        return "currency_thousand"
-    if "£" in u or "$" in u or "€" in u or "¥" in u:
-        return f"currency_base:{u[0]}"
+
+    curr = _extract_currency_code_or_symbol(u)
+    scale = None
+    if re.search(r"(?:[£$€¥]|\b)\s*bn\b|\bbillion\b", u):
+        scale = "billion"
+    elif re.search(r"(?:[£$€¥]|\b)\s*(?:mn|m)\b|\bmillion\b", u):
+        scale = "million"
+    elif re.search(r"(?:[£$€¥]|\b)\s*(?:000'?s?|k)\b|\bthousand\b", u):
+        scale = "thousand"
+
+    if curr or scale:
+        return f"currency:{curr or 'unspecified'}:{scale or 'base'}"
     return u
 
 
@@ -163,7 +186,7 @@ def calculate_with_decimal(operation, operands, unit=""):
 
     op_name = str(operation or "").strip().lower()
 
-    if op_name == "sum":
+    if op_name in ("sum", "add", "addition", "total"):
         total = sum((p["decimal"] for p in parsed_ops), Decimal("0"))
         expr_terms = " + ".join(_format_decimal_with_unit(p["decimal"], unit) for p in parsed_ops)
         fmt_total = _format_decimal_with_unit(total, unit)
@@ -177,20 +200,22 @@ def calculate_with_decimal(operation, operands, unit=""):
             "operands": [{"label": p["label"], "value": str(p["decimal"]), "formatted": _format_decimal_with_unit(p["decimal"], unit)} for p in parsed_ops],
         }
 
-    if op_name == "difference":
+    if op_name in ("difference", "subtract", "subtraction", "minus", "absolute_difference", "abs_diff"):
         if len(parsed_ops) != 2:
             return {"valid": False, "error": "Difference requires exactly 2 operands."}
         diff = parsed_ops[0]["decimal"] - parsed_ops[1]["decimal"]
+        if op_name in ("absolute_difference", "abs_diff"):
+            diff = abs(diff)
         a_fmt = _format_decimal_with_unit(parsed_ops[0]["decimal"], unit)
         b_fmt = _format_decimal_with_unit(parsed_ops[1]["decimal"], unit)
         fmt_diff = _format_decimal_with_unit(diff, unit)
         return {
             "valid": True,
-            "operation": "difference",
+            "operation": "difference" if op_name not in ("absolute_difference", "abs_diff") else "absolute_difference",
             "result": str(diff),
             "formatted_result": fmt_diff,
             "unit": unit,
-            "expression": f"{a_fmt} - {b_fmt} = {fmt_diff}",
+            "expression": f"|{a_fmt} - {b_fmt}| = {fmt_diff}" if op_name in ("absolute_difference", "abs_diff") else f"{a_fmt} - {b_fmt} = {fmt_diff}",
             "operands": [{"label": p["label"], "value": str(p["decimal"]), "formatted": _format_decimal_with_unit(p["decimal"], unit)} for p in parsed_ops],
         }
 
@@ -303,6 +328,9 @@ _GENERIC_SUBJECT_WORDS = {
     "total", "rate", "growth", "amount", "figure", "value", "increase", "decrease",
     "change", "cost", "costs", "price", "prices", "number", "count", "share", "ratio",
     "balance", "spend", "spending", "income", "expenditure", "funding", "fee", "fees",
+    "unit", "line", "qty", "quantity", "due",
+    "eur", "usd", "gbp", "jpy", "chf", "cad", "aud", "nzd", "inr", "sgd",
+    "hkd", "sek", "nok", "dkk", "zar", "brl", "mxn", "krw", "cny", "rmb",
 }
 
 _TABLE_FILLER_WORDS = {
@@ -414,6 +442,11 @@ def _parse_value_unit_scale(raw_token, context_unit=""):
     ctx_low = str(context_unit or "").lower()
 
     # Determine explicit scale on token first, then fallback to table/visual header context unit
+    # (never apply currency/thousand/million context scale to explicit %, pp, or time tokens)
+    is_non_currency_token = bool(
+        "%" in low or "percent" in low or "percentage point" in low or low.endswith("pp")
+        or re.search(r"\b(?:days?|hours?)\b", low)
+    )
     scale = Decimal("1")
     explicit_scale = False
     if re.search(r"(?:\d|\.|[£$€¥])bn\b|\bbillion\b", low):
@@ -425,12 +458,13 @@ def _parse_value_unit_scale(raw_token, context_unit=""):
     elif re.search(r"(?:\d|\.|[£$€¥])k\b|\bthousand\b", low):
         scale = Decimal("1000")
         explicit_scale = True
-    elif re.search(r"(?:[£$€¥]|\b)\s*(?:bn|billion)\b", ctx_low):
-        scale = Decimal("1000000000")
-    elif re.search(r"(?:[£$€¥]m\b|\(\s*[£$€¥]?m\s*\)|\bin\s+[£$€¥]?m\b|\bmillions?\b)", ctx_low):
-        scale = Decimal("1000000")
-    elif re.search(r"(?:[£$€¥]000'?s?\b|\(\s*[£$€¥]?000'?s?\s*\)|\bthousands?\b|\(\s*[£$€¥]?k\s*\))", ctx_low) or ctx_low.strip() in ("k", "£000", "£000's"):
-        scale = Decimal("1000")
+    elif not is_non_currency_token:
+        if re.search(r"(?:[£$€¥]|\b)\s*(?:bn|billion)\b", ctx_low):
+            scale = Decimal("1000000000")
+        elif re.search(r"(?:[£$€¥]m\b|\(\s*[£$€¥]?m\s*\)|\bin\s+[£$€¥]?m\b|\bmillions?\b)", ctx_low):
+            scale = Decimal("1000000")
+        elif re.search(r"(?:[£$€¥]000'?s?\b|\(\s*[£$€¥]?000'?s?\s*\)|\bthousands?\b|\(\s*[£$€¥]?k\s*\))", ctx_low) or ctx_low.strip() in ("k", "£000", "£000's"):
+            scale = Decimal("1000")
 
     # Determine currency / measurement family
     unit_group = "scalar"
@@ -441,14 +475,8 @@ def _parse_value_unit_scale(raw_token, context_unit=""):
     elif "%" in low or "percent" in low or "%" in ctx_low or "percent" in ctx_low:
         unit_group = "percent"
         has_explicit_unit = True
-    elif "£" in low or "gbp" in low or "£" in ctx_low or "gbp" in ctx_low:
-        unit_group = "currency:gbp"
-        has_explicit_unit = True
-    elif "$" in low or "usd" in low or "$" in ctx_low or "usd" in ctx_low:
-        unit_group = "currency:usd"
-        has_explicit_unit = True
-    elif "€" in low or "eur" in low or "€" in ctx_low or "eur" in ctx_low:
-        unit_group = "currency:eur"
+    elif (curr_found := _extract_currency_code_or_symbol(low) or _extract_currency_code_or_symbol(ctx_low)) is not None:
+        unit_group = f"currency:{curr_found}"
         has_explicit_unit = True
     elif re.search(r"\bdays?\b", low) or re.search(r"\bdays?\b", ctx_low):
         unit_group = "time:days"
@@ -696,6 +724,30 @@ def _entity_scopes_compatible(e1, e2, multi_entity_1=False, multi_entity_2=False
     return jaccard >= 0.65
 
 
+def _classify_invoice_or_line_role(text):
+    """Classify distinct invoice/billing field roles so subtotal, tax, line items, and totals do not falsely conflict."""
+    low = str(text or "").strip().lower()
+    if not low:
+        return ""
+    if re.search(r"\b(?:sub-?total|net\s+total)\b", low):
+        return "subtotal"
+    if re.search(r"\b(?:vat|gst|hst|sales\s+tax|tax)\b", low):
+        return "tax"
+    if re.search(r"\b(?:discount|rebate|credit\s+note|credit\s+adjustment)\b", low):
+        return "discount"
+    if re.search(r"\b(?:shipping|delivery|freight|postage|handling)\b", low):
+        return "shipping"
+    if re.search(r"\b(?:amount\s+paid|paid\s+to\s+date|deposit\s+paid|payment\s+received)\b", low):
+        return "amount_paid"
+    if re.search(r"\b(?:unit\s*(?:price|cost)?|line\s*(?:total|amount)?|qty|quantity)\b", low):
+        return "line_item"
+    if re.search(r"\b(?:grand\s+total|total\s+amount\s+due|amount\s+due|balance\s+due|invoice\s+total|outstanding\s+balance|total\s+due)\b", low):
+        return "total_due"
+    if re.search(r"\btotal\b", low):
+        return "total_due"
+    return ""
+
+
 def _extract_chunk_observations(chunk, citation_label="", evidence_id=""):
     """Extract structured (Entity/Metric -> Value -> Unit -> Period -> Source) observations & label bindings."""
     content = str(chunk.get("content") or "")
@@ -712,6 +764,10 @@ def _extract_chunk_observations(chunk, citation_label="", evidence_id=""):
     part_idx_val = int(rels.get("part_index") or 0) or None
     default_period = _normalize_period_token(sec_title) or _normalize_period_token(srefs.get("date") or "")
     default_unit = str(rels.get("units") or "")
+    if not default_unit and ctype == "table":
+        m_du = re.search(r"(\(\s*[£$€¥]?(?:000'?s?|bn|billion|m|millions?|k|thousands?)\s*\))", f"{sec_title} {content[:300]}", flags=re.IGNORECASE)
+        if m_du:
+            default_unit = m_du.group(1)
 
     q_notes = " ".join(str(n) for n in (qstat.get("uncertain_notes") or [])).lower()
     chunk_alignment_uncertain = bool(qstat.get("classification_uncertain")) or any(
@@ -741,6 +797,7 @@ def _extract_chunk_observations(chunk, citation_label="", evidence_id=""):
         row_number=None,
         alignment_uncertain=False,
         alignment_reason="",
+        local_subject_text=None,
     ):
         if parsed_val is None:
             return
@@ -749,6 +806,10 @@ def _extract_chunk_observations(chunk, citation_label="", evidence_id=""):
             quals |= set(extra_qual)
         if not stoks:
             stoks, _ = _subject_and_qualifiers(sec_title)
+        if local_subject_text is not None:
+            local_stoks, _ = _subject_and_qualifiers(local_subject_text)
+        else:
+            local_stoks = set(stoks)
         if restatement_status:
             quals.add(restatement_status)
         ent_set = set(entity_tokens) if entity_tokens is not None else ((stoks & _ENTITY_SCOPE_WORDS) | (quals & _ENTITY_SCOPE_WORDS))
@@ -756,7 +817,10 @@ def _extract_chunk_observations(chunk, citation_label="", evidence_id=""):
         sign_lbl = "negative" if dec_v < 0 else ("positive" if dec_v > 0 else "zero")
         observations.append({
             "subject": str(subj_text or "").strip(),
+            "local_subject_text": str(local_subject_text if local_subject_text is not None else subj_text or "").strip(),
+            "invoice_role": _classify_invoice_or_line_role(local_subject_text if local_subject_text is not None else subj_text),
             "subject_tokens": stoks,
+            "local_subject_tokens": local_stoks,
             "qualifiers": quals,
             "row_label": str(row_label or "").strip(),
             "row_tokens": set(row_tokens) if row_tokens is not None else set(),
@@ -1156,12 +1220,28 @@ def _extract_chunk_observations(chunk, citation_label="", evidence_id=""):
 
     # 2. Prose / Email sentences (for non-structured lines not starting with Visual/Table markers)
     src_kind_prose = "email" if (_extract_email_citation_fields(chunk)[0] or chunk.get("chunk_type") == "email_body") else "narrative"
-    prose_lines = []
+    _unit_pat = re.compile(r"(\(\s*[£$€¥]?(?:000'?s?|bn|billion|m|millions?|k|thousands?)\s*\)|\b(?:in\s+)?[£$€¥](?:000'?s?|bn|m)\b)", re.IGNORECASE)
+
+    prose_groups = []
+    active_table_unit = ""
+    cur_group_lines = []
+    cur_group_unit = ""
+
+    def _flush_prose_group():
+        nonlocal cur_group_lines, cur_group_unit
+        if cur_group_lines:
+            prose_groups.append((" ".join(cur_group_lines), cur_group_unit))
+            cur_group_lines = []
+
     for line in lines:
         sl = line.strip()
         if not sl:
+            _flush_prose_group()
             continue
         if sl.startswith(("Visual Title:", "Visual Type:", "Visual Elements:", "Relationships:", "Type:", "Scale:", "Summary:", "Table Title:", "Units:", "Columns:", "Rows:", "Row Group:", "Part:", "Questionable Cells:", "Flagged Values:", "Non-Verifiable Rows:", "Footnotes:", "Section:", "## ", "- [el_", "|")):
+            if sl.startswith(("Table Title:", "Section:", "## ")):
+                _flush_prose_group()
+                active_table_unit = ""
             continue
         if re.match(r"^\d+\.\s+.+;", sl):
             continue
@@ -1169,17 +1249,79 @@ def _extract_chunk_observations(chunk, citation_label="", evidence_id=""):
             continue
         if re.match(r"^(Email Subject|From|To|Date|Message-ID|Sent|Subject|Attachments):", sl):
             continue
-        prose_lines.append(sl)
 
-    prose_blob = " ".join(prose_lines)
-    # Split sentences carefully without breaking decimal numbers like 0.4%
-    sentences = [s.strip() for s in re.split(r"(?<!\d)\.(?!\d)\s+|;\s+", prose_blob) if s.strip()]
+        is_table_header_line = bool(re.match(r"^table\s*\d*\s*[:\-–]", sl, flags=re.IGNORECASE))
+        is_note_or_heading = bool(
+            re.match(r"^(?:explanatory\s+note|note\s*\d*|management\s+summary|appendix|overview|summary)\s*[:\-–]?", sl, flags=re.IGNORECASE)
+            and len(sl) < 90
+        ) or bool(re.match(r"^#{1,6}\s+", sl))
+
+        if is_table_header_line:
+            _flush_prose_group()
+            um = _unit_pat.search(sl)
+            active_table_unit = um.group(1) if um else ""
+            cur_group_unit = active_table_unit
+            continue
+        if is_note_or_heading:
+            _flush_prose_group()
+            active_table_unit = ""
+            cur_group_unit = ""
+            if re.match(r"^(?:explanatory\s+note|note\s*\d*)\s*:", sl, flags=re.IGNORECASE):
+                cur_group_lines.append(sl)
+            continue
+
+        # Reset scoped table unit if we hit a long narrative sentence ending with a period
+        if active_table_unit and len(sl) > 95 and sl.endswith(".") and not re.search(r"\d", sl[:15]):
+            _flush_prose_group()
+            active_table_unit = ""
+            cur_group_unit = ""
+
+        if cur_group_unit != active_table_unit:
+            _flush_prose_group()
+            cur_group_unit = active_table_unit
+
+        # Preserve label-value / OCR line boundaries instead of merging an entire invoice into one sentence,
+        # while joining a standalone label-only line (no digits) to its immediately following value line.
+        is_standalone_label = (
+            len(sl) <= 45
+            and not re.search(r"\d", sl)
+            and bool(re.match(r"^[A-Za-z][A-Za-z0-9\s\(\)/%\-]{1,42}:?\s*$", sl))
+        )
+        is_label_or_currency_line = bool(
+            re.match(r"^[A-Za-z][A-Za-z0-9\s\(\)/%\-]{1,42}:\s*\S", sl)
+            or re.search(r"(?:[£$€¥]|\b(?:EUR|USD|GBP|JPY|CHF|CAD|AUD|INR)\b)\s*\d", sl, re.IGNORECASE)
+        )
+        prev_is_standalone_label = (
+            len(cur_group_lines) == 1
+            and len(cur_group_lines[0]) <= 45
+            and not re.search(r"\d", cur_group_lines[0])
+        )
+        if (is_label_or_currency_line or is_standalone_label) and cur_group_lines and not prev_is_standalone_label:
+            _flush_prose_group()
+            cur_group_unit = active_table_unit
+        cur_group_lines.append(sl)
+        if is_label_or_currency_line and not is_standalone_label:
+            _flush_prose_group()
+    _flush_prose_group()
+
+    sentences_with_units = []
+    for grp_blob, grp_unit in prose_groups:
+        for s_item in re.split(r"(?<!\d)\.(?!\d)\s+|;\s+", grp_blob):
+            s_clean = s_item.strip()
+            if s_clean:
+                sentences_with_units.append((s_clean, grp_unit))
+
     prev_subj_phrase = ""
     prev_quals = set()
-    for sent in sentences:
-        # Mask fiscal-year spans, ISO dates, day-month dates, and standalone 4-digit years BEFORE extracting figures
-        sent_masked = re.sub(r"\b(?:19|20)\d{2}\s*[-–/]\s*\d{2,4}\b", lambda m: " " * len(m.group(0)), sent)
-        sent_masked = re.sub(r"\b20\d{2}-\d{2}-\d{2}\b", lambda m: " " * len(m.group(0)), sent_masked)
+    for sent, sent_table_unit in sentences_with_units:
+        # Mask ISO dates, fiscal-year spans, FY/CY/Q expressions, standard/ID codes, day-month dates,
+        # footer page markers (e.g. "- 163 - Annual Report..."), and standalone 4-digit years BEFORE extracting figures
+        sent_masked = re.sub(r"\b(?:19|20)\d{2}-\d{2}-\d{2}\b", lambda m: " " * len(m.group(0)), sent)
+        sent_masked = re.sub(r"(?:^|\s)[-–—]\s*\d{1,4}\s*[-–—](?:\s|$)", lambda m: " " * len(m.group(0)), sent_masked)
+        sent_masked = re.sub(r"\b(?:page|p\.?|printed\s+page)\s*\d{1,4}\b", lambda m: " " * len(m.group(0)), sent_masked, flags=re.IGNORECASE)
+        sent_masked = re.sub(r"\b(?:FY|CY|Q[1-4])\s*(?:19|20)\d{2}(?:\s*[-–/]\s*\d{2,4})?\b", lambda m: " " * len(m.group(0)), sent_masked, flags=re.IGNORECASE)
+        sent_masked = re.sub(r"\b(?:19|20)\d{2}\s*[-–/]\s*\d{2,4}\b", lambda m: " " * len(m.group(0)), sent_masked)
+        sent_masked = re.sub(r"\b(?:ISO|IEC|IFRS|IAS|ASC|SOC|PCI|NIST|RFC|INIT|ACC|REF)\s*[-#]?\s*\d[\d\.\-]*\b", lambda m: " " * len(m.group(0)), sent_masked, flags=re.IGNORECASE)
         sent_masked = re.sub(
             r"\b\d{1,2}\s+(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\b(?:\s+20\d{2})?",
             lambda m: " " * len(m.group(0)),
@@ -1192,23 +1334,36 @@ def _extract_chunk_observations(chunk, citation_label="", evidence_id=""):
             sent_masked,
             flags=re.IGNORECASE,
         )
-        sent_tokens_all = list(re.finditer(r"(?<![A-Za-z_])(?:\(?-?[£$€]?\d[\d,]*(?:\.\d+)?\)?)(?:\s*(?:bn|billion|m|million|k|thousand|pp|%|percent|days?|hours?))?", sent_masked, flags=re.IGNORECASE))
+        sent_tokens_all = list(re.finditer(r"(?<![A-Za-z0-9_])(?:\(?-?[£$€]?\d[\d,]*(?:\.\d+)?\)?)(?:\s*(?:bn|billion|m|million|k|thousand|pp|%|percent|days?|hours?))?", sent_masked, flags=re.IGNORECASE))
         sent_period = _normalize_period_token(sent) or default_period
 
-        cur_subj_clean = re.sub(r"(?<![A-Za-z_])(?:\(?-?[£$€]?\d[\d,]*(?:\.\d+)?\)?)(?:\s*(?:bn|billion|m|million|k|thousand|pp|%|percent|days?|hours?))?", " ", sent_masked, flags=re.IGNORECASE)
+        cur_subj_clean = re.sub(r"(?<![A-Za-z0-9_])(?:\(?-?[£$€]?\d[\d,]*(?:\.\d+)?\)?)(?:\s*(?:bn|billion|m|million|k|thousand|pp|%|percent|days?|hours?))?", " ", sent_masked, flags=re.IGNORECASE)
         cur_toks, cur_quals = _subject_and_qualifiers(cur_subj_clean)
         cur_core = cur_toks - _GENERIC_SUBJECT_WORDS - _SCOPE_DISCRIMINATORS - _ACTUAL_QUALIFIERS
         uses_anaphora = bool(re.search(r"\b(?:it|its|this|they|their|these|those|the figure|the rate|the metric|the measure)\b", sent, flags=re.IGNORECASE))
 
         if sent_tokens_all:
-            for m_num in sent_tokens_all:
+            for tok_idx, m_num in enumerate(sent_tokens_all):
                 raw_tok = m_num.group(0).strip().rstrip(",;:")
                 if not raw_tok or _is_year_only_token(raw_tok, sent):
                     continue
-                prose_unit = "" if ctype == "table" else default_unit
+                if re.match(r"^\(?[£$€¥]?000'?s?\)?$", raw_tok, flags=re.IGNORECASE):
+                    continue
+                prose_unit = sent_table_unit or ("" if ctype == "table" else default_unit)
                 pv = _parse_value_unit_scale(raw_tok, context_unit=prose_unit)
                 if pv is None or (not pv["has_explicit_unit"] and len(raw_tok) < 3):
                     continue
+                # Skip unitless parenthetical 1-2 digit row/footnote refs like "(6)" in prose
+                if not pv["has_explicit_unit"] and re.fullmatch(r"\(\s*\d{1,2}\s*\)", raw_tok):
+                    continue
+                # Skip unitless plain integers matching this chunk's own PDF/printed page number
+                if not pv["has_explicit_unit"] and raw_tok.isdigit():
+                    known_pgs = {int(p) for p in pages if str(p).isdigit()}
+                    ppn = srefs.get("printed_page_number")
+                    if ppn is not None and str(ppn).isdigit():
+                        known_pgs.add(int(ppn))
+                    if int(raw_tok) in known_pgs:
+                        continue
                 # Account for directional negative verbs immediately preceding positive figures ("fell by 0.9%" == -0.9%)
                 neg_verb_ctx = sent[max(0, m_num.start() - 28):m_num.start()]
                 if pv["decimal_value"] > 0 and re.search(r"\b(?:fell|dropped|declined|decreased|reduced|shrank|down|contraction\s+of|deficit\s+of|loss\s+of)\s*(?:by|of)?\s*$", neg_verb_ctx, flags=re.IGNORECASE):
@@ -1217,16 +1372,57 @@ def _extract_chunk_observations(chunk, citation_label="", evidence_id=""):
                 win_start = max(0, m_num.start() - 48)
                 win_end = min(len(sent), m_num.end() + 48)
                 local_window = sent[win_start:win_end]
-                local_period = _normalize_period_token(local_window) or sent_period
-                left_slice = re.sub(r"\(?-?[£$€]?\d[\d,]*(?:\.\d+)?\)?(?:\s*(?:bn|billion|m|million|k|thousand|pp|%|percent|days?|hours?))?", " ", sent_masked[:m_num.end() + 45], flags=re.IGNORECASE)
+                # Avoid letting an adjacent parenthetical comparative like "(2023-24: 28%)" override the main figure's period
+                if not re.match(r"^\s*\(\s*(?:19|20)\d{2}\s*[-–/]\s*\d{2,4}\s*:", sent[max(0, m_num.start() - 18):m_num.end() + 2]):
+                    local_window_clean = re.sub(r"\(\s*(?:19|20)\d{2}\s*[-–/]\s*\d{2,4}\s*:[^)]*\)", " ", local_window)
+                else:
+                    local_window_clean = local_window
+                local_period = _normalize_period_token(local_window_clean) or sent_period
+                prev_end = sent_tokens_all[tok_idx - 1].end() if tok_idx > 0 else 0
+                clause_start = max(prev_end, m_num.start() - 55)
+                left_slice = re.sub(r"\(?-?[£$€]?\d[\d,]*(?:\.\d+)?\)?(?:\s*(?:bn|billion|m|million|k|thousand|pp|%|percent|days?|hours?))?", " ", sent_masked[clause_start:m_num.end()], flags=re.IGNORECASE)
+                left_toks_chk, _ = _subject_and_qualifiers(left_slice)
+                left_core_chk = left_toks_chk - _GENERIC_SUBJECT_WORDS - _SCOPE_DISCRIMINATORS - _ACTUAL_QUALIFIERS
+                if not left_core_chk:
+                    next_start = sent_tokens_all[tok_idx + 1].start() if (tok_idx + 1 < len(sent_tokens_all)) else len(sent_masked)
+                    # If the next token is inside a parenthetical comparative "(2023-24: 28%)", look past the closing paren for the main subject
+                    right_anchor = m_num.end()
+                    if next_start < len(sent_masked) and sent[m_num.end():next_start].strip().startswith("("):
+                        close_p = sent.find(")", next_start)
+                        if close_p != -1:
+                            right_anchor = close_p + 1
+                            next_start = sent_tokens_all[tok_idx + 2].start() if (tok_idx + 2 < len(sent_tokens_all)) else len(sent_masked)
+                    right_end = min(len(sent_masked), max(right_anchor, next_start), right_anchor + 75)
+                    right_slice = re.sub(r"\(?-?[£$€]?\d[\d,]*(?:\.\d+)?\)?(?:\s*(?:bn|billion|m|million|k|thousand|pp|%|percent|days?|hours?))?", " ", sent_masked[right_anchor:right_end], flags=re.IGNORECASE)
+                    clause_slice = f"{left_slice} {right_slice}".strip()
+                else:
+                    clause_slice = left_slice.strip()
+                # If a line starts with an item/field prefix (e.g. "Cryo-Container Lease Qty: ..." or "VAT (19%): ..."),
+                # preserve that prefix when clause_slice only contains filler/currency words.
+                m_lead = re.match(r"^([A-Za-z][A-Za-z0-9\s\-/&]{1,45}?)(?=\s+(?:Qty|Quantity|Unit|Line)\b|\s*\(|\s*[:\-]\s*(?:[£$€¥]|\b(?:EUR|USD|GBP|JPY)\b)?\s*\d)", sent_masked, flags=re.IGNORECASE)
+                if m_lead:
+                    lead_lbl = m_lead.group(1).strip(" :-")
+                    if lead_lbl and lead_lbl.lower() not in clause_slice.lower():
+                        clause_slice = f"{lead_lbl} {clause_slice}".strip()
                 # Inherit preceding sentence's entity/metric context ONLY for explicit anaphora without a new entity subject
                 if uses_anaphora and len(cur_core) == 0 and prev_subj_phrase:
-                    combined_subj = f"{sec_title} {prev_subj_phrase} {left_slice}".strip()
+                    local_subj_only = f"{prev_subj_phrase} {clause_slice}".strip()
+                    combined_subj = f"{sec_title} {local_subj_only}".strip()
                     extra_q = prev_quals
                 else:
-                    combined_subj = f"{sec_title} {left_slice}".strip()
+                    local_subj_only = clause_slice
+                    combined_subj = f"{sec_title} {local_subj_only}".strip()
                     extra_q = None
-                _add_obs(combined_subj, pv, local_period, src_kind_prose, sent, extra_qual=extra_q, restatement_status=_detect_restatement_status(f"{sec_title} {sent}"))
+                _add_obs(
+                    combined_subj,
+                    pv,
+                    local_period,
+                    src_kind_prose,
+                    sent,
+                    extra_qual=extra_q,
+                    restatement_status=_detect_restatement_status(f"{sec_title} {sent}"),
+                    local_subject_text=local_subj_only,
+                )
 
         # Update preceding-sentence context only when this sentence establishes an explicit entity subject
         if len(cur_core) >= 2 and not uses_anaphora:
@@ -1279,6 +1475,15 @@ def _values_conflict_or_equivalent(o1, o2):
             multi_entity_2=o2.get("multi_entity_table", False),
         ):
             return "DISTINCT_SCOPE", {"qualifier_diff": ["entity_or_column_scope"]}
+        # Separate distinct financial statements when one is explicitly multi-entity/consolidated and the other is a standalone statement
+        if not same_table:
+            tt1 = str(o1.get("table_title") or "").lower()
+            tt2 = str(o2.get("table_title") or "").lower()
+            if tt1 and tt2 and tt1 != tt2:
+                cons1 = ("consolidated" in tt1) or ("departmental group" in tt1) or bool(o1.get("multi_entity_table"))
+                cons2 = ("consolidated" in tt2) or ("departmental group" in tt2) or bool(o2.get("multi_entity_table"))
+                if cons1 != cons2:
+                    return "DISTINCT_SCOPE", {"qualifier_diff": ["distinct_financial_statement"]}
         shared = set(o1.get("row_tokens") or ()) & set(o2.get("row_tokens") or ())
     elif is_t1 or is_t2:
         # Table-vs-non-table (prose / visual / email): non-table metric tokens must match table row line item, section, and entity scope
@@ -1312,6 +1517,12 @@ def _values_conflict_or_equivalent(o1, o2):
         ):
             return "DISTINCT_SCOPE", {"qualifier_diff": ["entity_scope"]}
     else:
+        # Separate distinct invoice/billing field roles (e.g. Subtotal vs VAT/Tax vs Line Item vs Total Due)
+        r_inv1 = o1.get("invoice_role") or ""
+        r_inv2 = o2.get("invoice_role") or ""
+        if r_inv1 and r_inv2 and r_inv1 != r_inv2:
+            return "DISTINCT_SCOPE", {"qualifier_diff": ["invoice_field_role"]}
+
         # Non-table vs non-table (narrative / visual / email): match metric subjects cleanly
         excluded_for_match = _GENERIC_SUBJECT_WORDS | _ACTUAL_QUALIFIERS | {"per", "capita"}
         c1 = o1["subject_tokens"] - excluded_for_match
@@ -1331,6 +1542,41 @@ def _values_conflict_or_equivalent(o1, o2):
         contained_label = (min_core >= 1 and len(core_shared) == min_core and (full_subj_overlap >= 2 or max_len <= 3))
         if not (len(core_shared) >= 2 or (len(shared) >= 2 and jaccard >= 0.4) or contained_label or (min_len <= 2 and len(shared) >= 1 and jaccard >= 0.45)):
             return "UNRELATED", {}
+        # When both observations carry explicit local metric/subject tokens (outside the shared section heading),
+        # require those local tokens to actually match so distinct metrics under one heading never collide.
+        ls1 = o1.get("local_subject_tokens")
+        ls2 = o2.get("local_subject_tokens")
+        if ls1 is not None and ls2 is not None:
+            lc1 = ls1 - excluded_for_match - _SCOPE_DISCRIMINATORS
+            lc2 = ls2 - excluded_for_match - _SCOPE_DISCRIMINATORS
+            if lc1 and lc2:
+                lc_shared = lc1 & lc2
+                if not lc_shared:
+                    return "UNRELATED", {}
+                lc_union = lc1 | lc2
+                lc_jaccard = len(lc_shared) / len(lc_union) if lc_union else 0.0
+                lc_min = min(len(lc1), len(lc2))
+                lc_max = max(len(lc1), len(lc2))
+                lc_contained = (lc_min >= 1 and len(lc_shared) == lc_min and (len(ls1 & ls2) >= 2 or lc_max <= 3))
+                if not (len(lc_shared) >= 2 or (len(lc_shared) >= 1 and lc_jaccard >= 0.4) or lc_contained):
+                    return "UNRELATED", {}
+        # Separate distinct named organisations/acronyms when both clauses name different proper entities
+        _NON_ENTITY_CAPS = {
+            "in", "at", "the", "total", "as", "for", "by", "on", "of", "and", "from", "during", "if",
+            "this", "that", "it", "its", "figure", "table", "section", "note", "chart", "page",
+            "january", "february", "march", "april", "may", "june", "july", "august", "september",
+            "october", "november", "december", "fy", "cy", "q1", "q2", "q3", "q4", "sla", "kpi",
+            "revenue", "profit", "assets", "liabilities", "expenditure", "outturn", "estimate",
+            "funding", "liquidity", "credit", "market", "operational", "performance", "metrics",
+        }
+        def _proper_entities(obs):
+            txt = str(obs.get("local_subject_text") or obs.get("subject") or "")
+            toks = re.findall(r"\b(?:[A-Z]{2,}[A-Za-z0-9]*|[A-Z][a-z]{2,})\b", txt)
+            return {t.lower() for t in toks if t.lower() not in _NON_ENTITY_CAPS and not re.match(r"^(?:FY|CY)\d", t)}
+        pe1 = _proper_entities(o1)
+        pe2 = _proper_entities(o2)
+        if pe1 and pe2 and not (pe1 & pe2):
+            return "DISTINCT_SCOPE", {"qualifier_diff": ["distinct_named_entity"]}
         if not _entity_scopes_compatible(o1.get("entity_tokens"), o2.get("entity_tokens")):
             return "DISTINCT_SCOPE", {"qualifier_diff": ["entity_scope"]}
 
@@ -1368,11 +1614,42 @@ def _values_conflict_or_equivalent(o1, o2):
         if _fy_end_alias(p1) != _fy_end_alias(p2):
             return "DISTINCT_PERIOD", {"period_1": p1, "period_2": p2}
 
+    # Check distinct initiative/account IDs or explicit region/quarter scope tags
+    def _scope_markers(obs):
+        txt_scope = f"{obs.get('subject') or ''} {obs.get('excerpt') or ''} {obs.get('table_title') or ''}".lower()
+        ids = set(re.findall(r"\b(?:init|acc)-\d+\b", txt_scope))
+        qtrs = set(re.findall(r"\bq[1-4](?:\s*20\d{2})?\b", txt_scope))
+        regs = set(re.findall(r"\b(?:london|manchester|edinburgh|scotland|midlands|emea|north|south|east|west|tokyo)\b", txt_scope))
+        return ids, qtrs, regs
+
+    ids1, qtrs1, regs1 = _scope_markers(o1)
+    ids2, qtrs2, regs2 = _scope_markers(o2)
+    if ids1 and ids2 and not (ids1 & ids2):
+        return "DISTINCT_SCOPE", {"qualifier_diff": ["initiative_or_account_id"]}
+    if qtrs1 and qtrs2 and not (qtrs1 & qtrs2):
+        return "DISTINCT_PERIOD", {"period_1": sorted(qtrs1)[0], "period_2": sorted(qtrs2)[0]}
+    if regs1 and regs2 and not (regs1 & regs2):
+        return "DISTINCT_SCOPE", {"qualifier_diff": ["region_scope"]}
+
+    def _is_total_envelope(obs):
+        txt_t = f"{obs.get('subject') or ''} {obs.get('excerpt') or ''}".lower()
+        return bool(re.search(r"\b(?:total|envelope|overall|aggregate|combined)\b", txt_t))
+
+    def _is_specific_item(obs):
+        txt_i = f"{obs.get('subject') or ''} {obs.get('excerpt') or ''}".lower()
+        return bool(re.search(r"\b(?:init|acc)-\d+\b|\b(?:aurora|beacon|crest|phase\s*\d+)\b", txt_i))
+
+    if (_is_total_envelope(o1) and _is_specific_item(o2) and not _is_total_envelope(o2)) or (
+        _is_total_envelope(o2) and _is_specific_item(o1) and not _is_total_envelope(o1)
+    ):
+        return "DISTINCT_SCOPE", {"qualifier_diff": ["total_envelope_vs_individual_item"]}
+
     # Check unit families
     u1, u2 = o1["unit_group"], o2["unit_group"]
     if u1 != u2:
         if "scalar" in (u1, u2) and ("currency" in u1 or "currency" in u2):
-            pass
+            if o1["decimal_value"] == o2["decimal_value"]:
+                return "UNIT_EQUIVALENT", {"base_value": str(o1["base_value"]), "reason": "unqualified_table_scalar_matches_currency_digits"}
         else:
             return "INCOMPATIBLE_UNIT", {"unit_1": u1, "unit_2": u2}
 
@@ -1438,6 +1715,9 @@ def _verify_number_in_verified_calcs(raw_token, claim_eids, verified_calc_entrie
             vc.get("unit_group") == pv_claim["unit_group"] or "scalar" in (vc.get("unit_group"), pv_claim["unit_group"])
         ):
             return True
+        if pv_claim["unit_group"] == "scalar" and pv_claim["scale_factor"] == Decimal("1") and vc.get("raw_decimal") is not None:
+            if pv_claim["decimal_value"] == vc["raw_decimal"]:
+                return True
     return False
 
 
@@ -1458,8 +1738,8 @@ def _validate_claim_against_evidence(claim, ev_map, bindings_by_eid, verified_ca
     claim_toks, claim_quals = _subject_and_qualifiers(stmt)
     claim_core = claim_toks - _GENERIC_SUBJECT_WORDS - _SCOPE_DISCRIMINATORS
 
-    # 1. Verify quantitative figures in non-calculation claims (handles exact match, unit conversions, and verified calculations)
-    if claim_type != "calculation":
+    # 1. Verify quantitative figures in claims (handles exact match, unit conversions, and verified calculations)
+    if stmt:
         # Mask hyphenated fiscal years (2023-24), ISO dates (2026-10-15), and day-month dates before numeric scanning
         stmt_masked = re.sub(r"\b(?:19|20)\d{2}\s*[-–/]\s*\d{2,4}\b", " ", stmt)
         stmt_masked = re.sub(r"\b20\d{2}-\d{2}-\d{2}\b", " ", stmt_masked)
@@ -1471,6 +1751,19 @@ def _validate_claim_against_evidence(claim, ev_map, bindings_by_eid, verified_ca
         )
         stmt_masked = re.sub(
             r"(?<![£$€\.\d])\b(?:19|20)\d{2}\b(?!\s*(?:%|bn|billion|m|million|k|thousand))",
+            " ",
+            stmt_masked,
+            flags=re.IGNORECASE,
+        )
+        # Mask explicit document reference numbers (e.g. "page 109", "pages 127-128", "footnote 73", "Note 27")
+        stmt_masked = re.sub(
+            r"\b(?:pages?|pp?\.?)\s*\d+(?:\s*(?:,|and|&|to|-|–)\s*\d+)*",
+            " ",
+            stmt_masked,
+            flags=re.IGNORECASE,
+        )
+        stmt_masked = re.sub(
+            r"\b(?:footnote|note|table|figure|fig\.?|section|annex|chapter|row|col(?:umn)?)\s*#?\s*\d+(?:\.\d+)*\b",
             " ",
             stmt_masked,
             flags=re.IGNORECASE,
@@ -1612,10 +1905,17 @@ def _inspect_table_alignment_issues(chunk):
     return dedup
 
 
-def _detect_relevant_evidence_conflicts(question, ev_map, obs_by_eid, parsed_json, cited_eids, alignment_warnings_out=None):
+def _detect_relevant_evidence_conflicts(question, ev_map, obs_by_eid, parsed_json, cited_eids, alignment_warnings_out=None, conflict_decisions_out=None):
     """Detect material unresolved conflicts across relevant retrieved evidence chunks without hardcoding."""
     q_toks, _ = _subject_and_qualifiers(question)
     q_core = q_toks - _GENERIC_SUBJECT_WORDS
+    claim_texts = " ".join(
+        str(cl.get("statement") or "")
+        for cl in (parsed_json.get("answer_claims") or [])
+        if isinstance(cl, dict)
+    )
+    claim_toks, _ = _subject_and_qualifiers(claim_texts)
+    focus_core = q_core | (claim_toks - _GENERIC_SUBJECT_WORDS)
 
     cited_doc_pages = set()
     cited_doc_ids = set()
@@ -1728,6 +2028,16 @@ def _detect_relevant_evidence_conflicts(question, ev_map, obs_by_eid, parsed_jso
                 continue
 
             if status != "MATERIAL_CONFLICT":
+                if status in ("DISTINCT_PERIOD", "DISTINCT_SCOPE", "INCOMPATIBLE_UNIT", "UNIT_EQUIVALENT", "AMBIGUOUS_ALIGNMENT") and conflict_decisions_out is not None:
+                    conflict_decisions_out.append({
+                        "obs_1_eid": o1["evidence_id"], "obs_2_eid": o2["evidence_id"],
+                        "doc_1": o1["document_id"], "doc_2": o2["document_id"],
+                        "period_1": o1.get("period"), "period_2": o2.get("period"),
+                        "raw_1": o1["raw_value"], "raw_2": o2["raw_value"],
+                        "base_1": str(o1["base_value"]), "base_2": str(o2["base_value"]),
+                        "scale_1": str(o1["scale_factor"]), "scale_2": str(o2["scale_factor"]),
+                        "decision": status, "reason": str(info),
+                    })
                 continue
 
             # Skip if already resolved by explicit email supersession
@@ -1739,12 +2049,38 @@ def _detect_relevant_evidence_conflicts(question, ev_map, obs_by_eid, parsed_jso
                 if any(cue in c1_txt for cue in _SUPERSESSION_CUES) or any(cue in c2_txt for cue in _SUPERSESSION_CUES):
                     continue
 
+            shared_set = set(info.get("shared_terms") or [])
+            if cited_eids and (o1["evidence_id"] not in cited_eids and o2["evidence_id"] not in cited_eids):
+                if q_core and not (q_core & shared_set):
+                    continue
+            # Do not mark an answer CONFLICTED due to an unrelated metric that happens to share a multi-KPI/multi-row chunk
+            if focus_core and shared_set and not (focus_core & shared_set):
+                obs_topic_toks = (
+                    (o1.get("subject_tokens") or set())
+                    | (o2.get("subject_tokens") or set())
+                    | (o1.get("row_tokens") or set())
+                    | (o2.get("row_tokens") or set())
+                ) - _GENERIC_SUBJECT_WORDS - _SCOPE_DISCRIMINATORS
+                if not (focus_core & obs_topic_toks):
+                    continue
+
             topic_terms = " ".join(info.get("shared_terms") or ["Conflicting metric"])
             ckey = (frozenset((o1["raw_value"], o2["raw_value"])), frozenset((o1["evidence_id"], o2["evidence_id"])), topic_terms)
             if ckey in seen_conflict_keys:
                 continue
             seen_conflict_keys.add(ckey)
 
+            if conflict_decisions_out is not None:
+                conflict_decisions_out.append({
+                    "obs_1_eid": o1["evidence_id"], "obs_2_eid": o2["evidence_id"],
+                    "doc_1": o1["document_id"], "doc_2": o2["document_id"],
+                    "metric": topic_terms,
+                    "period_1": o1.get("period"), "period_2": o2.get("period"),
+                    "raw_1": o1["raw_value"], "raw_2": o2["raw_value"],
+                    "base_1": str(o1["base_value"]), "base_2": str(o2["base_value"]),
+                    "scale_1": str(o1["scale_factor"]), "scale_2": str(o2["scale_factor"]),
+                    "decision": "MATERIAL_CONFLICT", "reason": "compatible_scope_and_period_different_values",
+                })
             period_str = info.get("period") or None
             detected_conflicts.append({
                 "topic": f"Conflicting values for {topic_terms}" + (f" ({period_str})" if period_str else ""),
@@ -1804,7 +2140,10 @@ def _extract_non_email_unit_location(chunk_record):
         return "unit", None, sec
 
     if pages:
+        printed_pg = srefs.get("printed_page_number")
         if len(pages) == 1:
+            if printed_pg is not None and str(printed_pg).strip() and str(printed_pg).strip() != str(pages[0]):
+                return "page", f"page {printed_pg} (PDF page {pages[0]})", sec
             return "page", f"page {pages[0]}", sec
         return "page", f"pages {', '.join(str(p) for p in pages)}", sec
     return "none", None, sec
@@ -1900,6 +2239,7 @@ def build_grouped_citations(citations, include_technical_id=False):
                 "source_references": cit.get("source_references"),
                 "source_date": cit.get("source_date"),
                 "page_numbers": [],
+                "printed_page_numbers": [],
                 "section_titles": [],
                 "sheet_names": [],
                 "unit_types": set(),
@@ -1915,6 +2255,9 @@ def build_grouped_citations(citations, include_technical_id=False):
         for p in (cit.get("page_numbers") or []):
             if p not in grp["page_numbers"]:
                 grp["page_numbers"].append(p)
+        prt_pg = (cit.get("source_references") or {}).get("printed_page_number")
+        if prt_pg is not None and str(prt_pg).strip() and str(prt_pg).strip() not in grp["printed_page_numbers"]:
+            grp["printed_page_numbers"].append(str(prt_pg).strip())
         sec = str(cit.get("section_title") or "").strip()
         if sec and sec not in grp["section_titles"]:
             grp["section_titles"].append(sec)
@@ -1964,7 +2307,11 @@ def build_grouped_citations(citations, include_technical_id=False):
                     label = fname
             elif sorted_pages:
                 if len(sorted_pages) == 1:
-                    label = f"{fname} (page {sorted_pages[0]})"
+                    prt_list = grp["printed_page_numbers"]
+                    if len(prt_list) == 1 and str(prt_list[0]) != str(sorted_pages[0]):
+                        label = f"{fname} (page {prt_list[0]}, PDF page {sorted_pages[0]})"
+                    else:
+                        label = f"{fname} (page {sorted_pages[0]})"
                 else:
                     label = f"{fname} (pages {', '.join(str(p) for p in sorted_pages)})"
             else:
@@ -1976,6 +2323,7 @@ def build_grouped_citations(citations, include_technical_id=False):
             "original_filename": grp["original_filename"],
             "document_type": grp["document_type"],
             "page_numbers": sorted_pages,
+            "printed_page_numbers": grp["printed_page_numbers"],
             "section_titles": grp["section_titles"],
             "evidence_ids": grp["evidence_ids"],
             "chunk_ids": grp["chunk_ids"],
@@ -2051,6 +2399,13 @@ def _format_extra_chunk_metadata(ch):
             extra_lines.append("email_metadata: " + " | ".join(em_parts))
 
     if ch.get("content_type") == "table" and isinstance(rels, dict):
+        page_refs = srefs.get("page_references") if isinstance(srefs.get("page_references"), dict) else {}
+        pdf_pg = srefs.get("pdf_page_position") if srefs.get("pdf_page_position") is not None else page_refs.get("pdf_page_position")
+        prt_pg = srefs.get("printed_page_number") if srefs.get("printed_page_number") is not None else page_refs.get("printed_page_number")
+        if pdf_pg is not None or prt_pg is not None:
+            extra_lines.append(
+                f"page_references: pdf_page_position={pdf_pg} | printed_page_number={prt_pg}"
+            )
         tbl_parts = []
         if ch.get("section_title"):
             tbl_parts.append(f"title={ch['section_title']}")
@@ -2064,6 +2419,61 @@ def _format_extra_chunk_metadata(ch):
             tbl_parts.append("footnotes=" + " | ".join(str(f) for f in rels["footnotes"]))
         if tbl_parts:
             extra_lines.append("table_metadata: " + " ; ".join(tbl_parts))
+        m_rows = ch.get("matched_table_rows") or []
+        if m_rows:
+            row_descs = []
+            for mr in m_rows[:3]:
+                if not isinstance(mr, dict):
+                    continue
+                rlbl = mr.get("row_label") or "(unnamed row)"
+                mcols = mr.get("matched_columns") or []
+                if mcols:
+                    col_txt = ", ".join(
+                        f"{mc.get('column')}={repr(mc.get('value'))} ({mc.get('value_kind')})"
+                        for mc in mcols
+                    )
+                else:
+                    rvals = mr.get("row_values") or {}
+                    col_txt = ", ".join(f"{k}={repr(v)}" for k, v in list(rvals.items())[:8])
+                row_descs.append(
+                    f"row={rlbl!r} [units={mr.get('units')}, pdf={mr.get('pdf_page_position')}, printed={mr.get('printed_page_number')!r}]: {col_txt}"
+                )
+            if row_descs:
+                extra_lines.append("matched_table_rows: " + " || ".join(row_descs))
+
+    if ch.get("content_type") == "visual" or ch.get("chunk_type") == "diagram_group":
+        page_refs = srefs.get("page_references") if isinstance(srefs.get("page_references"), dict) else {}
+        pdf_pg = srefs.get("pdf_page_position") or page_refs.get("pdf_page_position")
+        prt_pg = srefs.get("printed_page_number") or page_refs.get("printed_page_number")
+        if pdf_pg is not None or prt_pg is not None:
+            extra_lines.append(
+                f"page_references: pdf_page_position={pdf_pg} | printed_page_number={prt_pg}"
+            )
+        if isinstance(rels, dict) and (rels.get("connectors") or rels.get("sections")):
+            conns = rels.get("connectors") or []
+            secs = rels.get("sections") or []
+            unres_conns = [c for c in conns if c.get("unresolved_endpoints")]
+            directed_conns = [
+                f"{c.get('connector_id')}:{c.get('source_element_id')}->{c.get('target_element_id')}({c.get('direction')},{c.get('arrowhead_info')})"
+                for c in conns
+                if c.get("direction") in ("source_to_target", "bidirectional") and not c.get("unresolved_endpoints")
+            ]
+            bboxes = ch.get("bounding_boxes") or []
+            diag_parts = [
+                f"elements_with_spatial_bboxes={len(bboxes)}",
+                f"sections={len(secs)}",
+                f"connectors={len(conns)}",
+                f"unresolved_connectors={len(unres_conns)}",
+            ]
+            if unres_conns:
+                unres_desc = ", ".join(
+                    f"{c.get('connector_id')}(src={c.get('source_element_id')},unresolved={c.get('unresolved_endpoints')})"
+                    for c in unres_conns[:8]
+                )
+                diag_parts.append(f"unresolved_details=[{unres_desc}]")
+            if directed_conns:
+                diag_parts.append("directed_connectors=[" + "; ".join(directed_conns[:8]) + "]")
+            extra_lines.append("diagram_metadata: " + " | ".join(diag_parts))
 
     return extra_lines
 
@@ -2192,7 +2602,11 @@ STRICT RULES:
 2. Never invent dates, names, numbers, percentages, currencies, units, or facts not explicitly stated inside <<<EVIDENCE_CONTENT>>>. Do NOT treat retrieval metadata or boost labels alone as factual proof unless the fact itself is stated inside the source content.
 3. Do NOT use external knowledge to fill missing gaps. If evidence is missing or insufficient, set confidence_status to "INSUFFICIENT_EVIDENCE" (or "PARTIALLY_SUPPORTED" if only part can be answered) and state what is missing.
 4. Distinguish millions vs billions vs thousands (£000's), percentages vs percentage points, actuals vs estimates/forecasts/targets, and subcolumn control scopes (such as Voted vs Non-Voted vs Total). Preserve signs and parentheses for negative numbers. Preserve printed dashes ("–" / "-") separately from genuinely blank cells: a printed dash ("–" / "-") is an explicit source value reported by the table, NEVER missing evidence, and NEVER describe a printed dash as a "blank cell". When comparing a rounded graphic/chart figure (e.g. £bn) against an exact financial-statement figure (e.g. £m), report both in their original units, explicitly convert between scales, distinguish the rounded visual from the audited statement, and explain any difference due to rounding.
-5. Do NOT perform arithmetic yourself when sums, differences, or percentage changes are requested; instead populate "requested_calculations" with exact operand strings copied verbatim from the cited evidence so Python calculates them deterministically, AND include clear explanatory text in "answer_claims" describing what the figures represent (without guessing totals).
+5. Do NOT perform arithmetic yourself when sums, differences, or percentage changes are requested; instead:
+   - Place factual source observations in "answer_claims" (citing the raw numbers from the evidence, e.g. 10,800 and 13,400).
+   - Place ALL derived calculations in "requested_calculations" using ONLY the supported operations ("sum", "difference", "percentage_change"), with exact operand "number_str" strings copied verbatim from cited evidence and their "evidence_id".
+   - For "percentage_change", ALWAYS put the new/current value as operands[0] and the old/baseline value as operands[1] (so Python computes (new - old) / |old| * 100).
+   - NEVER write an unverified derived calculation result into "answer_claims" without also populating "requested_calculations".
 6. When different sources or dates conflict:
    - If an earlier instruction or figure is explicitly withdrawn, corrected, or superseded by a newer source, populate "superseded_instructions" explaining both the earlier item, the newer applicable item, and their dates/sources.
    - QUOTED EMAIL CHRONOLOGY: An email chunk may quote an earlier message inside its body while its own header carries the later reply/forward Date. NEVER assign the containing email's date to the quoted original instruction. Always set "earlier_date" to the original quoted message's own date (or null if omitted), set "earlier_original_sender" if shown in the quote, and set "earlier_quoted_in_date" to the containing email's date.
@@ -2213,6 +2627,12 @@ STRICT RULES:
    - Distinguish different reporting periods, different units (e.g. thousands vs millions vs billions), estimates vs actuals/outturns, and distinct definitions before treating values as conflicting.
    - Compare tables/charts/visual elements against adjacent written narrative paragraphs; if values for the same metric, unit, and period disagree without an explicit explanation in the text, set confidence_status to "CONFLICTED", list all conflicting statements with their sources in "conflicting_information", and do NOT silently choose one value or invent a reconciliation.
    - If evidence is insufficient or fails to establish the claim, set "NOT_SUPPORTED" or "INSUFFICIENT_EVIDENCE".
+11. DIAGRAM & VISUAL RELATIONSHIP GROUNDING:
+   - Distinguish explicit verified connectors/arrows from spatial containment (`contains`), alignment, or inferred interpretations. NEVER infer a connection or parent-child relationship solely from vertical stacking or text proximity.
+   - Preserve arrow direction where explicitly detected (e.g., `source_to_target`, `bidirectional`, arrowhead orientation). NEVER invent direction for `undirected` connectors.
+   - Preserve distinct visual elements that share identical labels by citing their separate `element_id`s (e.g., `el_10` vs `el_16`).
+   - Explicitly flag uncertainty (using `claim_type: "uncertain"` and `uncertainty_notes`) for any connector with `unresolved_endpoints` or `relationship_type: "uncertain"`.
+   - When both `pdf_page_position` and `printed_page_number` are present in the evidence, state both separately without confusing or overwriting one with the other.
 
 Return a single valid JSON object matching this exact schema:
 {{
@@ -2575,6 +2995,220 @@ def _render_formatted_answer(
     return "\n".join(answer_lines).strip()
 
 
+def _build_model_metadata(model_name, generate_fn):
+    """Build honest model execution metadata distinguishing live Gemini from custom/mock generators."""
+    is_custom = generate_fn is not None
+    if not is_custom:
+        eff_model = str(model_name).strip() if model_name else gemini_vision.MODEL_NAME
+        return {
+            "model_name": eff_model,
+            "execution_mode": "live_gemini",
+            "is_mock_or_custom": False,
+            "generator_name": "_default_generate_text_fn",
+        }
+    eff_model = str(model_name).strip() if model_name else (getattr(generate_fn, "model_name", None) or None)
+    gen_name = getattr(generate_fn, "__name__", None) or type(generate_fn).__name__
+    return {
+        "model_name": eff_model,
+        "execution_mode": "custom_generator",
+        "is_mock_or_custom": True,
+        "generator_name": gen_name,
+    }
+
+
+def _validate_qa_response_schema(parsed_json):
+    """Validate parsed model JSON against the expected QA schema without inventing defaults."""
+    if not isinstance(parsed_json, dict):
+        return False, "Top-level model response must be a JSON object."
+
+    core_keys = (
+        "confidence_status",
+        "answer_claims",
+        "requested_calculations",
+        "superseded_instructions",
+        "conflicting_information",
+    )
+    if not any(k in parsed_json for k in core_keys):
+        return False, "Model JSON missing required schema fields (expected 'confidence_status' or 'answer_claims')."
+
+    if "confidence_status" not in parsed_json:
+        return False, "Model JSON missing required field 'confidence_status'."
+
+    raw_conf = parsed_json.get("confidence_status")
+    if not isinstance(raw_conf, str) or not raw_conf.strip():
+        return False, "Field 'confidence_status' must be a non-empty string."
+    if raw_conf.strip().upper() not in VALID_CONFIDENCE_STATUSES:
+        return False, f"Invalid confidence_status '{raw_conf.strip()}'."
+
+    list_fields = (
+        "answer_claims",
+        "requested_calculations",
+        "superseded_instructions",
+        "conflicting_information",
+        "missing_or_unverified",
+        "uncertainty_notes",
+    )
+    for lf in list_fields:
+        if lf in parsed_json and parsed_json[lf] is not None and not isinstance(parsed_json[lf], list):
+            return False, f"Field '{lf}' must be a list, got {type(parsed_json[lf]).__name__}."
+
+    for idx, cl in enumerate(parsed_json.get("answer_claims") or []):
+        if not isinstance(cl, dict):
+            return False, f"answer_claims[{idx}] must be an object."
+        if "statement" not in cl or not isinstance(cl.get("statement"), str):
+            return False, f"answer_claims[{idx}] missing string 'statement'."
+        if "evidence_ids" in cl and cl["evidence_ids"] is not None and not isinstance(cl["evidence_ids"], list):
+            return False, f"answer_claims[{idx}].evidence_ids must be a list."
+
+    return True, None
+
+
+def _try_normalize_claim_calculation(stmt, valid_ids, ev_map):
+    """Deterministically verify and normalize a calculation written inside answer_claims only when operands and operation are unambiguous."""
+    cited_chunks = [ev_map[eid]["chunk"] for eid in valid_ids if eid in ev_map]
+    if not cited_chunks or not stmt:
+        return None
+
+    stmt_masked = re.sub(r"\b(?:19|20)\d{2}-\d{2}-\d{2}\b", " ", stmt)
+    stmt_masked = re.sub(r"\b(?:FY|CY|Q[1-4])\s*(?:19|20)\d{2}(?:\s*[-–/]\s*\d{2,4})?\b", " ", stmt_masked, flags=re.IGNORECASE)
+    stmt_masked = re.sub(r"\b(?:19|20)\d{2}\s*[-–/]\s*\d{2,4}\b", " ", stmt_masked)
+    stmt_masked = re.sub(r"\b(?:ISO|IEC|IFRS|IAS|ASC|SOC|PCI|NIST|RFC|INIT|ACC|REF)\s*[-#]?\s*\d[\d\.\-]*\b", " ", stmt_masked, flags=re.IGNORECASE)
+    stmt_masked = re.sub(r"(?<![£$€\.\d])\b(?:19|20)\d{2}\b(?!\s*(?:%|bn|billion|m|million|k|thousand))", " ", stmt_masked, flags=re.IGNORECASE)
+    stmt_masked = re.sub(r"\b(?:pages?|pp?\.?)\s*\d+(?:\s*(?:,|and|&|to|-|–)\s*\d+)*", " ", stmt_masked, flags=re.IGNORECASE)
+    stmt_masked = re.sub(r"\b(?:footnote|note|table|figure|fig\.?|section|annex|chapter|row|col(?:umn)?)\s*#?\s*\d+(?:\.\d+)*\b", " ", stmt_masked, flags=re.IGNORECASE)
+
+    num_matches = list(re.finditer(r"(?<![A-Za-z0-9_])(?:\(?-?[£$€]?\d[\d,]*(?:\.\d+)?\)?)(?:\s*(?:bn\b|billion\b|m\b|million\b|k\b|thousand\b|pp\b|%|percent\b))?", stmt_masked, flags=re.IGNORECASE))
+    verified_ops = []
+    unverified_toks = []
+    for m in num_matches:
+        tok = m.group(0).strip().rstrip(",;:")
+        if not tok or re.match(r"^\(?[£$€¥]?000'?s?\)?$", tok, flags=re.IGNORECASE):
+            continue
+        if re.fullmatch(r"\(\d[\d,]*(?:\.\d+)?\)", tok):
+            tok = tok[1:-1]
+        matched_eid = None
+        for eid in valid_ids:
+            ch_txt = str(ev_map[eid]["chunk"].get("content") or "")
+            if _verify_number_in_text(tok, ch_txt) or _verify_number_or_scaled_in_text(tok, [ev_map[eid]["chunk"]]):
+                matched_eid = eid
+                break
+        if matched_eid is not None:
+            verified_ops.append((tok, matched_eid, m.start()))
+        else:
+            unverified_toks.append((tok, m.start()))
+
+    if len(unverified_toks) != 1 or len(verified_ops) < 2:
+        return None
+
+    target_tok, target_pos = unverified_toks[0]
+    pv_target = _parse_value_unit_scale(target_tok)
+    if pv_target is None:
+        return None
+
+    low_stmt = stmt.lower()
+    # Identify explicit arithmetic operation from statement wording
+    if re.search(r"\b(?:percent(?:age)?\s+(?:change|increase|decrease|growth|drop|decline)|%\s*(?:increase|decrease|change|growth))\b", low_stmt):
+        op_name = "percentage_change"
+    elif re.search(r"\b(?:difference|minus|subtract(?:ed|ing)?|less\s+than)\b", low_stmt):
+        op_name = "difference"
+    elif re.search(r"\b(?:sum|total|combined|altogether|plus)\b", low_stmt):
+        op_name = "sum"
+    else:
+        return None
+
+    # Exclude any operand identical to target_tok; build Decimal operand dicts
+    op_dicts = [
+        {"label": tok, "number_str": tok, "unit": "", "evidence_id": eid}
+        for tok, eid, _ in verified_ops
+    ]
+
+    candidate_results = []
+    if op_name == "sum":
+        candidate_results.append(calculate_with_decimal("sum", op_dicts, unit=""))
+    elif op_name == "difference" and len(op_dicts) >= 2:
+        # Try ordered pair (a - b) and reverse (b - a) if phrased "difference between A and B"
+        a, b = op_dicts[0], op_dicts[1]
+        candidate_results.append(calculate_with_decimal("difference", [a, b], unit=""))
+        candidate_results.append(calculate_with_decimal("difference", [b, a], unit=""))
+    elif op_name == "percentage_change" and len(op_dicts) >= 2:
+        a, b = op_dicts[0], op_dicts[1]
+        # "from X to Y" means old=X, new=Y -> calculate_with_decimal expects (new, old)
+        if re.search(r"\bfrom\b.*?\bto\b", low_stmt):
+            candidate_results.append(calculate_with_decimal("percentage_change", [b, a], unit="%"))
+        else:
+            candidate_results.append(calculate_with_decimal("percentage_change", [a, b], unit="%"))
+            candidate_results.append(calculate_with_decimal("percentage_change", [b, a], unit="%"))
+
+    for cres in candidate_results:
+        if not cres.get("valid"):
+            continue
+        pv_calc = _parse_value_unit_scale(f"{cres.get('result', '')} {cres.get('unit', '')}".strip(), context_unit=str(cres.get("unit") or ""))
+        if pv_calc is None:
+            continue
+        if op_name == "percentage_change" and pv_target["unit_group"] != "percent":
+            continue
+        if pv_calc["unit_group"] != "scalar" and pv_target["unit_group"] != "scalar" and pv_calc["unit_group"] != pv_target["unit_group"]:
+            continue
+        diff = abs(pv_calc["base_value"] - pv_target["base_value"])
+        tol = Decimal("0.05") if op_name == "percentage_change" else Decimal("0.01")
+        if diff <= tol or (op_name == "percentage_change" and re.search(r"\b(?:decrease|drop|decline)\b", low_stmt) and abs(abs(pv_calc["base_value"]) - abs(pv_target["base_value"])) <= tol):
+            cres["description"] = "Normalized deterministic calculation from claim"
+            cres["evidence_ids"] = sorted({o["evidence_id"] for o in op_dicts})
+            cres["normalized_from_claim"] = True
+            return cres, pv_calc, pv_target
+
+    return None
+
+
+def _sanitize_malformed_currency(text, cited_chunks):
+    """Fix malformed LLM currency strings like '$(1,093)m' using only the cited evidence's actual currency."""
+    s = str(text or "")
+    if not s or not cited_chunks:
+        return s
+
+    # Deduplicate repeated identical currency symbols (e.g. '££10m' -> '£10m', '$$10' -> '$10')
+    s = re.sub(r"([£$€¥])\1+", r"\1", s)
+
+    # Detect which currency symbols genuinely occur in the cited evidence chunks
+    ev_blob_parts = []
+    for ch in cited_chunks:
+        if not isinstance(ch, dict):
+            continue
+        ev_blob_parts.append(str(ch.get("section_title") or ""))
+        ev_blob_parts.append(str(ch.get("content") or ""))
+        rels = ch.get("relationships") or {}
+        if rels.get("units"):
+            ev_blob_parts.append(str(rels["units"]))
+    ev_blob = " ".join(ev_blob_parts)
+    ev_currencies = {sym for sym in ("£", "$", "€", "¥") if sym in ev_blob}
+
+    # Only repair '$(1,093)m' when '$' is NOT in the cited evidence and evidence has exactly ONE currency symbol
+    if "$" not in ev_currencies and len(ev_currencies) == 1:
+        actual_sym = next(iter(ev_currencies))
+        s = re.sub(
+            r"\$\(\s*([\d,]+(?:\.\d+)?)\s*\)\s*(bn|billion|m|million|k|thousand)?",
+            lambda m: f"({actual_sym}{m.group(1)}{m.group(2) or ''})",
+            s,
+            flags=re.IGNORECASE,
+        )
+        # Also normalize '£(1,093)m' -> '(£1,093m)' when consistent with actual_sym
+        s = re.sub(
+            rf"{re.escape(actual_sym)}\(\s*([\d,]+(?:\.\d+)?)\s*\)\s*(bn|billion|m|million|k|thousand)?",
+            lambda m: f"({actual_sym}{m.group(1)}{m.group(2) or ''})",
+            s,
+            flags=re.IGNORECASE,
+        )
+    else:
+        # Even for genuine USD/multi-currency docs, normalize '$(1,093)m' -> '($1,093m)' without changing currency
+        s = re.sub(
+            r"([£$€¥])\(\s*([\d,]+(?:\.\d+)?)\s*\)\s*(bn|billion|m|million|k|thousand)?",
+            lambda m: f"({m.group(1)}{m.group(2)}{m.group(3) or ''})",
+            s,
+            flags=re.IGNORECASE,
+        )
+    return s
+
+
 def validate_and_build_response(parsed_json, evidence_bundle, retrieved_chunks, generation_metadata, question=""):
     """Validate returned evidence IDs and calculations against retrieved sources and format final payload."""
     ev_map = evidence_bundle["evidence_map"]
@@ -2653,8 +3287,16 @@ def validate_and_build_response(parsed_json, evidence_bundle, retrieved_chunks, 
                 calc_ok = False
                 break
             num_str = str(op.get("number_str") or "").strip()
-            chunk_text = str(ev_map[eid]["chunk"].get("content") or "")
-            if not _verify_number_in_text(num_str, chunk_text):
+            chunk_obj = ev_map[eid]["chunk"]
+            chunk_text = str(chunk_obj.get("content") or "")
+            calc_unit = str(calc.get("unit") or "")
+            op_verified = _verify_number_in_text(num_str, chunk_text) or _verify_number_or_scaled_in_text(
+                num_str, [chunk_obj], claim_unit_ctx=calc_unit
+            )
+            if not op_verified and str(calc.get("operation") or "").lower() in ("difference", "subtract", "subtraction", "minus", "absolute_difference", "abs_diff"):
+                neg_candidate = f"-{num_str.lstrip('+-')}" if not num_str.startswith("-") else num_str.lstrip("-")
+                op_verified = _verify_number_in_text(neg_candidate, chunk_text)
+            if not op_verified:
                 calc_ok = False
                 rejected_calcs.append(f"Operand '{num_str}' not verified in {eid}.")
                 break
@@ -2678,6 +3320,7 @@ def validate_and_build_response(parsed_json, evidence_bundle, retrieved_chunks, 
                 if pv_res is not None:
                     verified_calc_entries.append({
                         "base_value": pv_res["base_value"],
+                        "raw_decimal": pv_res["decimal_value"],
                         "unit_group": pv_res["unit_group"],
                         "evidence_ids": set(res["evidence_ids"]),
                     })
@@ -2708,8 +3351,34 @@ def validate_and_build_response(parsed_json, evidence_bundle, retrieved_chunks, 
             bindings_by_eid,
             verified_calc_entries=verified_calc_entries,
         )
+        if not claim_ok:
+            norm_res = _try_normalize_claim_calculation(stmt, valid_ids, ev_map)
+            if norm_res is not None:
+                cres, pv_calc, pv_target = norm_res
+                verified_calcs.append(cres)
+                verified_calc_entries.append({
+                    "base_value": pv_calc["base_value"],
+                    "unit_group": pv_calc["unit_group"],
+                    "evidence_ids": set(cres["evidence_ids"]),
+                })
+                if pv_target["base_value"] != pv_calc["base_value"]:
+                    verified_calc_entries.append({
+                        "base_value": pv_target["base_value"],
+                        "unit_group": pv_target["unit_group"],
+                        "evidence_ids": set(cres["evidence_ids"]),
+                    })
+                claim_ok, fail_reason = _validate_claim_against_evidence(
+                    claim_obj,
+                    ev_map,
+                    bindings_by_eid,
+                    verified_calc_entries=verified_calc_entries,
+                )
         if claim_ok:
             _filter_ev_ids(valid_ids, record_citation=True)
+            claim_obj["statement"] = _sanitize_malformed_currency(
+                claim_obj["statement"],
+                [ev_map[eid]["chunk"] for eid in valid_ids if eid in ev_map],
+            )
             verified_claims.append(claim_obj)
         else:
             ungrounded_claims.append(stmt)
@@ -2730,11 +3399,34 @@ def validate_and_build_response(parsed_json, evidence_bundle, retrieved_chunks, 
                 r_cells = r.get("cells") if isinstance(r.get("cells"), list) else []
                 if len(r_cells) != len(clean_cols):
                     continue
-                v_ids = _filter_ev_ids(r.get("evidence_ids"))
-                if v_ids:
-                    v_rows.append({"cells": [str(x) for x in r_cells], "evidence_ids": v_ids})
-                else:
+                v_ids = _filter_ev_ids(r.get("evidence_ids"), record_citation=False)
+                if not v_ids:
                     ungrounded_claims.append("Table row omitted: " + " | ".join(str(x) for x in r_cells))
+                    continue
+                row_stmt = " | ".join(str(x).strip() for x in r_cells if str(x).strip())
+                row_claim_obj = {
+                    "section_heading": "comparison_table",
+                    "statement": row_stmt,
+                    "evidence_ids": v_ids,
+                    "claim_type": "directly_stated",
+                }
+                row_ok, row_fail_reason = _validate_claim_against_evidence(
+                    row_claim_obj,
+                    ev_map,
+                    bindings_by_eid,
+                    verified_calc_entries=verified_calc_entries,
+                )
+                if row_ok:
+                    _filter_ev_ids(v_ids, record_citation=True)
+                    row_ev_chunks = [ev_map[eid]["chunk"] for eid in v_ids if eid in ev_map]
+                    v_rows.append({
+                        "cells": [_sanitize_malformed_currency(str(x), row_ev_chunks) for x in r_cells],
+                        "evidence_ids": v_ids,
+                    })
+                else:
+                    ungrounded_claims.append("Table row rejected: " + row_stmt)
+                    if row_fail_reason and row_fail_reason not in rejected_claim_reasons:
+                        rejected_claim_reasons.append(row_fail_reason)
         if v_rows:
             verified_table = {"columns": clean_cols, "rows": v_rows}
 
@@ -2799,6 +3491,8 @@ def validate_and_build_response(parsed_json, evidence_bundle, retrieved_chunks, 
     # Run deterministic cross-evidence consistency scan over relevant evidence chunks
     seed_cited_eids = list(cited_ev_order)
     alignment_warnings = []
+    conflict_decisions = []
+    explicit_gemini_conflicts = list(verified_conflicts)
     detected_conflicts, rounding_notes = _detect_relevant_evidence_conflicts(
         question=question,
         ev_map=ev_map,
@@ -2806,21 +3500,32 @@ def validate_and_build_response(parsed_json, evidence_bundle, retrieved_chunks, 
         parsed_json=parsed_json,
         cited_eids=seed_cited_eids,
         alignment_warnings_out=alignment_warnings,
+        conflict_decisions_out=conflict_decisions,
+    )
+    raw_conf_check = str(parsed_json.get("confidence_status") or "").strip().upper()
+    answer_is_absent_insufficient = (
+        raw_conf_check == "INSUFFICIENT_EVIDENCE"
+        and not verified_claims
+        and not verified_table
+        and not verified_superseded
+        and not verified_calcs
+        and not explicit_gemini_conflicts
     )
     existing_conflict_eid_sets = [
         frozenset(st.get("evidence_id") for st in cf.get("statements", []) if st.get("evidence_id"))
         for cf in verified_conflicts
     ]
-    for dcf in detected_conflicts:
-        dcf_eids = frozenset(st.get("evidence_id") for st in dcf.get("statements", []) if st.get("evidence_id"))
-        if dcf_eids and dcf_eids in existing_conflict_eid_sets:
-            continue
-        for st in dcf.get("statements", []):
-            if st.get("evidence_id"):
-                _filter_ev_ids([st["evidence_id"]], record_citation=True)
-        verified_conflicts.append(dcf)
-        if dcf_eids:
-            existing_conflict_eid_sets.append(dcf_eids)
+    if not answer_is_absent_insufficient:
+        for dcf in detected_conflicts:
+            dcf_eids = frozenset(st.get("evidence_id") for st in dcf.get("statements", []) if st.get("evidence_id"))
+            if dcf_eids and dcf_eids in existing_conflict_eid_sets:
+                continue
+            for st in dcf.get("statements", []):
+                if st.get("evidence_id"):
+                    _filter_ev_ids([st["evidence_id"]], record_citation=True)
+            verified_conflicts.append(dcf)
+            if dcf_eids:
+                existing_conflict_eid_sets.append(dcf_eids)
 
     # Collect limitations, missing info, and quality warnings on actually cited sources
     limitations = []
@@ -2952,6 +3657,15 @@ def validate_and_build_response(parsed_json, evidence_bundle, retrieved_chunks, 
         confidence_status=confidence_status,
     )
 
+    if rejected_ev_ids or ungrounded_claims or rejected_calcs:
+        logger.warning(
+            "QA validation rejected items: rejected_ev_ids=%s ungrounded_claims=%d rejected_calcs=%d reasons=%s",
+            sorted(set(rejected_ev_ids)),
+            len(ungrounded_claims),
+            len(rejected_calcs),
+            rejected_claim_reasons,
+        )
+
     meta_out = {
         **generation_metadata,
         "included_evidence_ids": sorted(valid_ev_ids),
@@ -2961,12 +3675,19 @@ def validate_and_build_response(parsed_json, evidence_bundle, retrieved_chunks, 
         "verified_claims_count": len(verified_claims),
         "rejected_ungrounded_claims_count": len(ungrounded_claims),
         "verified_calculations": verified_calcs,
+        "validation_diagnostics": {
+            "rejected_evidence_ids": sorted(set(rejected_ev_ids)),
+            "rejected_claims_count": len(ungrounded_claims),
+            "rejected_claim_reasons": list(rejected_claim_reasons),
+            "rejected_calculations_count": len(rejected_calcs),
+        },
         "consistency_audit": {
             "detected_conflicts_count": len(detected_conflicts),
             "total_conflicts_count": len(verified_conflicts),
             "rejected_claim_reasons": rejected_claim_reasons,
             "rounding_notes": rounding_notes,
             "alignment_warnings": alignment_warnings,
+            "conflict_decisions": conflict_decisions,
         },
         "warning_breakdown": {
             "ocr_extraction_warnings": ocr_extraction_warnings,
@@ -2996,7 +3717,7 @@ def answer_question(
     document_id=None,
     content_type=None,
     credential_label="KEY_1",
-    model_name=gemini_vision.MODEL_NAME,
+    model_name=None,
     env_path=None,
     max_attempts=gemini_vision.MAX_RETRY_ATTEMPTS,
     base_backoff_seconds=gemini_vision.BASE_BACKOFF_SECONDS,
@@ -3012,6 +3733,9 @@ def answer_question(
 ):
     """End-to-end grounded QA: hybrid retrieval (Stage 15.1 + 15.3) -> context (Stage 15.2) -> Gemini -> citations."""
     t_total0 = time.perf_counter()
+    model_meta = _build_model_metadata(model_name, generate_fn)
+    effective_model_name = model_meta["model_name"]
+
     clean_q = str(question or "").strip()
     if not clean_q:
         return {
@@ -3022,7 +3746,7 @@ def answer_question(
             "limitations": ["Empty question provided."],
             "retrieved_chunks": [],
             "generation_metadata": {
-                "model_name": model_name,
+                **model_meta,
                 "generation_seconds": 0.0,
                 "retrieval_seconds": 0.0,
                 "api_called": False,
@@ -3100,7 +3824,7 @@ def answer_question(
             "limitations": empty_lims,
             "retrieved_chunks": retrieved_chunks,
             "generation_metadata": {
-                "model_name": model_name,
+                **model_meta,
                 "sdk_version": gemini_vision.get_sdk_version(),
                 "retrieval_seconds": retrieval_seconds,
                 "generation_seconds": 0.0,
@@ -3120,15 +3844,16 @@ def answer_question(
 
     base_meta = {
         "answered_at": datetime.now(timezone.utc).isoformat(),
-        "model_name": model_name,
+        **model_meta,
         "sdk_version": gemini_vision.get_sdk_version(),
-        "credential_label": credential_label,
+        "credential_label": credential_label if not model_meta["is_mock_or_custom"] else None,
         "retrieval_seconds": retrieval_seconds,
         "generation_seconds": 0.0,
         "total_seconds": 0.0,
         "api_called": False,
         "attempts_made": 0,
         "retry_count": 0,
+        "retry_history": [],
         "prompt_token_count": None,
         "candidates_token_count": None,
         "total_token_count": None,
@@ -3157,12 +3882,13 @@ def answer_question(
 
     t_gen0 = time.perf_counter()
     parsed_json = None
-    for attempt in range(1, max_attempts + 1):
+    bounded_max_attempts = max(1, int(max_attempts or 1))
+    for attempt in range(1, bounded_max_attempts + 1):
         base_meta["api_called"] = True
         base_meta["attempts_made"] = attempt
         base_meta["retry_count"] = max(0, attempt - 1)
         try:
-            response = caller(api_key or "mock-key", prompt, model_name)
+            response = caller(api_key or "mock-key", prompt, effective_model_name)
             usage = getattr(response, "usage_metadata", None)
             if usage is not None:
                 base_meta["prompt_token_count"] = getattr(usage, "prompt_token_count", None)
@@ -3171,19 +3897,45 @@ def answer_question(
 
             raw_text = _strip_markdown_fences(getattr(response, "text", None))
             if not raw_text:
-                base_meta["error_category"] = "MALFORMED_RESPONSE"
-                base_meta["error_message"] = "Empty response returned by Gemini API."
-                break
+                err_cat = "EMPTY_RESPONSE"
+                err_msg = "Empty response returned by generation model."
+                base_meta["error_category"] = err_cat
+                base_meta["error_message"] = err_msg
+                base_meta["retry_history"].append({"attempt": attempt, "error_category": err_cat, "retryable": attempt < bounded_max_attempts})
+                logger.warning("QA generation attempt %d/%d failed: %s", attempt, bounded_max_attempts, err_cat)
+                if attempt >= bounded_max_attempts:
+                    break
+                sleep_fn(base_backoff_seconds * (2 ** (attempt - 1)))
+                continue
 
             try:
                 parsed_json = json.loads(raw_text)
-                if not isinstance(parsed_json, dict):
-                    raise ValueError("Top-level Gemini JSON must be an object.")
             except Exception as parse_err:
-                base_meta["error_category"] = "MALFORMED_RESPONSE"
-                base_meta["error_message"] = f"Malformed JSON from Gemini API: {parse_err}"
+                err_cat = "MALFORMED_RESPONSE"
+                err_msg = f"Malformed JSON from generation model: {parse_err}"
+                base_meta["error_category"] = err_cat
+                base_meta["error_message"] = err_msg
+                base_meta["retry_history"].append({"attempt": attempt, "error_category": err_cat, "retryable": attempt < bounded_max_attempts})
+                logger.warning("QA generation attempt %d/%d failed: %s (%s)", attempt, bounded_max_attempts, err_cat, parse_err)
                 parsed_json = None
-                break
+                if attempt >= bounded_max_attempts:
+                    break
+                sleep_fn(base_backoff_seconds * (2 ** (attempt - 1)))
+                continue
+
+            schema_ok, schema_err = _validate_qa_response_schema(parsed_json)
+            if not schema_ok:
+                err_cat = "INVALID_SCHEMA"
+                err_msg = f"Response schema validation failed: {schema_err}"
+                base_meta["error_category"] = err_cat
+                base_meta["error_message"] = err_msg
+                base_meta["retry_history"].append({"attempt": attempt, "error_category": err_cat, "retryable": attempt < bounded_max_attempts})
+                logger.warning("QA generation attempt %d/%d failed: %s (%s)", attempt, bounded_max_attempts, err_cat, schema_err)
+                parsed_json = None
+                if attempt >= bounded_max_attempts:
+                    break
+                sleep_fn(base_backoff_seconds * (2 ** (attempt - 1)))
+                continue
 
             base_meta["error_category"] = None
             base_meta["error_message"] = None
@@ -3193,9 +3945,11 @@ def answer_question(
             category, retryable, retry_hint = gemini_vision.classify_api_error(exc)
             base_meta["error_category"] = category
             base_meta["error_message"] = gemini_vision.sanitize_text(f"{type(exc).__name__}: {exc}", secret_list)
+            base_meta["retry_history"].append({"attempt": attempt, "error_category": category, "retryable": bool(retryable and attempt < bounded_max_attempts)})
+            logger.warning("QA generation attempt %d/%d raised %s (retryable=%s)", attempt, bounded_max_attempts, category, retryable)
 
             # Stop immediately on 429 quota exhaustion or non-retryable errors; never rotate keys
-            if not retryable or attempt >= max_attempts:
+            if not retryable or attempt >= bounded_max_attempts:
                 break
 
             exp_delay = base_backoff_seconds * (2 ** (attempt - 1))

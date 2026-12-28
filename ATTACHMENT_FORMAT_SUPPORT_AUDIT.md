@@ -2,7 +2,8 @@
 
 > **Audit Mode:** READ-ONLY technical inspection of `document-intelligence-system/`. No application code, database records, FAISS indexes, packages, or API state were modified.
 >
-> **Short Verdict:** End-to-end ingestion currently supports **only `.eml` emails (as the outer container) and `.pdf` email attachments**. Every other attachment format (`.docx`, `.xlsx`, `.pptx`, `.csv`, `.txt`, images, nested `.eml`, `.msg`, `.zip`, etc.) is **silently ignored** during MIME extraction before saving or malware scanning ever happens.
+> **Short Verdict:** End-to-end ingestion currently supports **only `.eml` emails (as the outer container) and `.pdf` email attachments**. Every other attachment format (`.docx`, `.xlsx`, `.pptx`, `.csv`, `.txt`, images, nested `.eml`, `.msg`, `.zip`, etc.) is **silently igno
+red** during MIME extraction before saving or malware scanning ever happens.
 
 ---
 

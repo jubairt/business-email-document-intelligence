@@ -24,9 +24,9 @@ DEFAULT_RENDERED_DIR = PROJECT_DIR / "data" / "rendered_pages"
 DEFAULT_EXTRACTED_DIR = PROJECT_DIR / "data" / "extracted_pages"
 DEFAULT_MANIFEST_PATH = DEFAULT_RENDERED_DIR / "manifest.json"
 DEFAULT_OUTPUT_DIR = (
-    PROJECT_DIR / "data" / "visual_reconstructions" / "stage8a21_page110_orientation_fix"
+    PROJECT_DIR / "data" / "visual_reconstructions" / "orientation_pilot"
 )
-DEFAULT_PILOT_PAGES = [110]
+DEFAULT_PILOT_PAGES = []
 
 
 def calculate_sha256(file_path):
@@ -318,6 +318,97 @@ def inverse_transform_bbox(bbox, orig_w, orig_h, rotation_deg):
     if rotation_deg == 270:
         return [round(orig_w - y1, 2), round(x0, 2), round(orig_w - y0, 2), round(x1, 2)]
     raise ValueError(f"Unsupported rotation angle: {rotation_deg}")
+
+
+def correct_rendered_image_orientation(
+    image_path,
+    corrected_image_path,
+    page_number=1,
+    pdf_rotation_metadata_deg=0,
+    ocr_engine=None,
+    use_cv_prescreen=True,
+):
+    """Detect and correct full-page orientation for any rendered PNG without trusting PDF metadata.
+
+    Preserves the original PNG untouched, writes the upright PNG to corrected_image_path when
+    rotation is applied, and returns ORIENTATION_UNCERTAIN without rotating if ambiguous.
+    """
+    orig_path = Path(image_path)
+    corr_path = Path(corrected_image_path)
+    orig_sha = calculate_sha256(orig_path)
+    img = cv2.imread(str(orig_path))
+    if img is None:
+        raise RuntimeError(f"Unable to read image: {orig_path}")
+    orig_h, orig_w = img.shape[:2]
+
+    cv_signals = measure_visual_text_orientation_cv(img)
+    pdf_rot = int(pdf_rotation_metadata_deg or 0) % 360
+
+    # Fast path: when CV indicates horizontal layout AND PDF metadata says upright, avoid 4-way OCR cost
+    if use_cv_prescreen and pdf_rot == 0 and not cv_signals.get("cv_suggests_rotated_90_or_270"):
+        return {
+            "page_number": int(page_number),
+            "status": "ALREADY_UPRIGHT",
+            "pdf_rotation_metadata_deg": pdf_rot,
+            "applied_rotation_deg_clockwise": 0,
+            "is_orientation_corrected": False,
+            "reason": "Fast CV prescreen confirmed horizontal layout with pdf_rotation_metadata=0.",
+            "original_image_path": str(orig_path),
+            "original_image_sha256": orig_sha,
+            "original_dimensions": {"width": orig_w, "height": orig_h},
+            "corrected_image_path": str(orig_path),
+            "corrected_image_sha256": orig_sha,
+            "corrected_dimensions": {"width": orig_w, "height": orig_h},
+            "cv_orientation_signals": cv_signals,
+            "polarity_candidates": [],
+            "coordinate_transformation": {"formula": "identity: (x, y) -> (x, y)"},
+        }
+
+    if ocr_engine is None:
+        from rapidocr import RapidOCR
+        ocr_engine = RapidOCR(params={"Global.use_cls": False})
+
+    applied_deg, status, reason, cv_signals, polarity_candidates = verify_page_orientation_independently(
+        img, ocr_engine
+    )
+
+    if status == "ORIENTATION_UNCERTAIN" or applied_deg == 0:
+        out_img_path = orig_path
+        corr_w, corr_h = orig_w, orig_h
+        corr_sha = orig_sha
+        applied_deg = 0
+    else:
+        corr_path.parent.mkdir(parents=True, exist_ok=True)
+        corr_img = rotate_image_by_deg(img, applied_deg)
+        cv2.imwrite(str(corr_path), corr_img)
+        corr_h, corr_w = corr_img.shape[:2]
+        corr_sha = calculate_sha256(corr_path)
+        out_img_path = corr_path
+
+    formula_desc = {
+        0: "identity: (x, y) -> (x, y)",
+        90: "90_cw: [x0, y0, x1, y1] -> [H - y1, x0, H - y0, x1]",
+        180: "180: [x0, y0, x1, y1] -> [W - x1, H - y1, W - x0, H - y0]",
+        270: "270_cw: [x0, y0, x1, y1] -> [y0, W - x1, y1, W - x0]",
+    }[applied_deg]
+
+    return {
+        "page_number": int(page_number),
+        "status": status,
+        "pdf_rotation_metadata_deg": pdf_rot,
+        "applied_rotation_deg_clockwise": applied_deg,
+        "is_orientation_corrected": (status == "CORRECTED" and applied_deg != 0),
+        "reason": reason,
+        "original_image_path": str(orig_path),
+        "original_image_sha256": orig_sha,
+        "original_dimensions": {"width": orig_w, "height": orig_h},
+        "corrected_image_path": str(out_img_path),
+        "corrected_image_sha256": corr_sha,
+        "corrected_dimensions": {"width": corr_w, "height": corr_h},
+        "cv_orientation_signals": cv_signals,
+        "polarity_candidates": polarity_candidates,
+        "coordinate_transformation": {"formula": formula_desc},
+    }
 
 
 def process_pilot_page(page_num, rendered_dir, extracted_dir, output_dir, ocr_engine=None):

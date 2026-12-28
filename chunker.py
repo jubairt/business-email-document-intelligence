@@ -12,6 +12,7 @@ full source-element accounting, and strict preservation of quality/uncertainty m
 from collections import Counter
 from datetime import datetime, timezone
 import hashlib
+import html
 import json
 import os
 from pathlib import Path
@@ -94,8 +95,8 @@ def _get_offline_wordpiece_tokenizer():
                 tok.no_truncation()
                 _TOKENIZER_CACHE = tok
                 return tok
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"Warning: offline WordPiece tokenizer unavailable, using fallback word count ({type(exc).__name__}).")
 
     _TOKENIZER_CACHE = False
     return None
@@ -188,6 +189,32 @@ def _base_provenance(page_record, extra_vision_records=None):
         "canonical_image_sha256": sel.get("canonical_image_sha256"),
         "coordinate_system": sel.get("coordinate_system"),
     }
+    pg_pos = page_record.get("physical_page_number")
+    page_refs = page_record.get("page_references")
+    if not isinstance(page_refs, dict) and pg_pos is not None:
+        try:
+            import diagram_extractor
+            vision_els = [
+                el for vr in (extra_vision_records or []) for el in (vr.get("visual_elements") or [])
+            ]
+            raw_md = (page_record.get("content") or {}).get("ocr_extracted_markdown") or ""
+            img_dims = sel.get("image_dimensions_px") or {}
+            page_refs = diagram_extractor.extract_page_references(
+                int(pg_pos),
+                visual_elements=vision_els,
+                raw_text=raw_md,
+                page_width=img_dims.get("width"),
+                page_height=img_dims.get("height"),
+            )
+        except Exception:
+            page_refs = None
+    if isinstance(page_refs, dict):
+        refs["pdf_page_position"] = page_refs.get("pdf_page_position", pg_pos)
+        refs["printed_page_number"] = page_refs.get("printed_page_number")
+        refs["page_references"] = page_refs
+    elif pg_pos is not None:
+        refs["pdf_page_position"] = int(pg_pos)
+        refs["printed_page_number"] = None
     file_fmt = sel.get("file_format") or page_record.get("file_format")
     mime_type = sel.get("mime_type") or page_record.get("mime_type")
     unit_meta = sel.get("unit_metadata") or page_record.get("unit_metadata")
@@ -258,7 +285,7 @@ def chunk_text_groups(page_record, section_groups, max_wordpieces=DEFAULT_MAX_TE
         parent_id = f"{doc_id}_p{pg:03d}_txt_{grp['group_index']:03d}"
         prefix = f"Section: {' > '.join(sec_path)}" if sec_path else (f"Section: {sec_title}" if sec_title else "")
 
-        para_texts = [b["text"] for b in grp["blocks"]]
+        para_texts = [html.unescape(str(b["text"])) if "&" in str(b["text"]) else b["text"] for b in grp["blocks"]]
         elem_ids = [f"p{pg:03d}_blk_{b['block_index']:03d}" for b in grp["blocks"]]
 
         # Group paragraphs inside this section without exceeding max_wordpieces
@@ -322,29 +349,45 @@ def chunk_text_groups(page_record, section_groups, max_wordpieces=DEFAULT_MAX_TE
 
 
 def _extract_table_context(page_record, table_index):
-    """Find nearest title/heading, units hint, and footnote blocks associated with a local table."""
+    """Find nearest title/heading, units hint, and footnote blocks associated with a local table.
+
+    Never lets a prose sentence overwrite an explicit preceding heading, and never pulls a
+    heading that appears *after* the table.
+    """
     blocks = (page_record.get("content") or {}).get("structured_blocks") or []
     table_blocks = [b for b in blocks if b.get("block_type") == "table_markdown"]
     tbl_blk_idx = table_blocks[table_index]["block_index"] if table_index < len(table_blocks) else None
 
+    _caption_re = re.compile(r"^(?:table|figure|chart|schedule|exhibit|appendix)\b", re.IGNORECASE)
     title = None
     last_heading = None
     footnotes = []
     for b in blocks:
         btype = b.get("block_type")
-        txt = b.get("text", "")
+        raw_txt = str(b.get("text", "") or "")
+        txt = html.unescape(raw_txt) if "&" in raw_txt else raw_txt
         if btype == "heading":
-            last_heading = _clean_heading_text(txt)
+            clean_h = _clean_heading_text(txt)
             if tbl_blk_idx is not None and b["block_index"] < tbl_blk_idx:
-                title = last_heading
+                last_heading = clean_h
+                title = clean_h
+            elif tbl_blk_idx is None:
+                last_heading = clean_h
         elif tbl_blk_idx is not None and b["block_index"] < tbl_blk_idx and btype == "paragraph":
-            if len(txt) <= 140:
-                title = txt
+            stripped = txt.strip()
+            if not stripped:
+                continue
+            # Explicit caption (e.g. "Table 4: ...") overrides heading
+            if _caption_re.match(stripped) and len(stripped) <= 160:
+                title = stripped
+            # Standalone short non-sentence label (no trailing period/colon) only when no heading exists yet
+            elif title is None and len(stripped) <= 100 and not stripped.endswith((".", ":")):
+                title = stripped
         elif tbl_blk_idx is not None and b["block_index"] > tbl_blk_idx and btype == "paragraph":
             if re.match(r"^\d{1,3}\s+[A-Z]", txt) or txt.lower().startswith(("note:", "source:", "figures ", "*")):
                 footnotes.append(txt)
 
-    return title or last_heading, footnotes[:4]
+    return (title if tbl_blk_idx is not None else (title or last_heading)), footnotes[:4]
 
 
 def _format_table_chunk_text(
@@ -356,6 +399,8 @@ def _format_table_chunk_text(
     part_idx,
     total_parts,
     sheet_name=None,
+    context_note=None,
+    continuation_note=None,
 ):
     """Format a structured header-aware table chunk preserving column-to-value bindings."""
     lines = []
@@ -363,6 +408,10 @@ def _format_table_chunk_text(
         lines.append(f"Worksheet: {sheet_name}")
     if title:
         lines.append(f"Table Title: {title}")
+    if context_note:
+        lines.append(f"Context: {context_note}")
+    if continuation_note:
+        lines.append(f"Cross-Page Continuation: {continuation_note}")
     if total_parts > 1:
         lines.append(f"Row Group: {part_idx} of {total_parts}")
     if units:
@@ -379,6 +428,170 @@ def _format_table_chunk_text(
     if footnotes:
         lines.append("Footnotes: " + " | ".join(footnotes))
     return "\n".join(lines)
+
+
+def _extract_table_context_paragraph(page_record, table_index):
+    """Return the short descriptive paragraph immediately preceding a table, if any."""
+    blocks = (page_record.get("content") or {}).get("structured_blocks") or []
+    table_blocks = [b for b in blocks if b.get("block_type") == "table_markdown"]
+    if table_index >= len(table_blocks):
+        return None
+    tbl_blk_idx = table_blocks[table_index]["block_index"]
+    prev_blocks = [b for b in blocks if b["block_index"] < tbl_blk_idx]
+    if not prev_blocks:
+        return None
+    last_b = prev_blocks[-1]
+    if last_b.get("block_type") != "paragraph":
+        return None
+    txt = str(last_b.get("text") or "").strip()
+    if not txt:
+        return None
+    return html.unescape(txt) if "&" in txt else txt
+
+
+def _disambiguate_grouped_headers(headers, rows, units=None):
+    """Disambiguate repeated column headers using cell value patterns (e.g. Amount vs %).
+
+    Returns (resolved_headers, grouped_headers_meta). When no duplicate headers exist,
+    returns (headers, None) unchanged without altering any cell values.
+    """
+    if not headers:
+        return headers, None
+    norm_counts = Counter(str(h).strip() for h in headers if str(h).strip())
+    dup_labels = {h for h, cnt in norm_counts.items() if cnt > 1}
+    if not dup_labels:
+        return headers, None
+
+    # Extract concise unit token (e.g. "£m", "$m", "£000") from unit hint when available
+    unit_tok = None
+    if units:
+        m_u = re.search(r"([£$€¥](?:000'?s?|bn|m|k))", str(units), re.IGNORECASE)
+        if m_u:
+            unit_tok = m_u.group(1)
+
+    _pct_re = re.compile(r"^\(?-?\d+(?:[.,]\d+)?%\)?$")
+    _num_re = re.compile(r"^\(?-?[£$€¥]?\d{1,3}(?:,\d{3})*(?:\.\d+)?\)?$|^\(?-?[£$€¥]?\d+(?:\.\d+)?\)?$")
+
+    def _classify_col(col_idx):
+        vals = [
+            str(r[col_idx]).strip()
+            for r in (rows or [])
+            if col_idx < len(r) and str(r[col_idx]).strip() not in ("", "-", "–", "—")
+        ]
+        if not vals:
+            return "empty"
+        pct_cnt = sum(1 for v in vals if _pct_re.match(v))
+        num_cnt = sum(1 for v in vals if _num_re.match(v))
+        if pct_cnt / len(vals) >= 0.7:
+            return "percentage"
+        if num_cnt / len(vals) >= 0.7:
+            return "amount"
+        return "other"
+
+    resolved = list(headers)
+    grouped_meta = []
+    seen_groups = {}
+    for idx, h in enumerate(headers):
+        h_s = str(h).strip()
+        if h_s in dup_labels:
+            seen_groups.setdefault(h_s, []).append(idx)
+
+    for base_label, idxs in seen_groups.items():
+        kinds = [_classify_col(i) for i in idxs]
+        has_pct = "percentage" in kinds
+        has_amt = "amount" in kinds
+        group_cols = []
+        for pos, (col_idx, kind) in enumerate(zip(idxs, kinds), 1):
+            if has_pct and has_amt and kind == "percentage":
+                new_lbl = f"{base_label} (%)"
+            elif has_pct and has_amt and kind == "amount":
+                new_lbl = f"{base_label} (Amount {unit_tok})" if unit_tok else f"{base_label} (Amount)"
+            else:
+                new_lbl = f"{base_label} (Col {pos})"
+            resolved[col_idx] = new_lbl
+            group_cols.append({"column_index": col_idx, "header": new_lbl, "value_kind": kind})
+        grouped_meta.append({
+            "group_header": base_label,
+            "column_indices": idxs,
+            "columns": group_cols,
+        })
+
+    return resolved, grouped_meta
+
+
+def _normalize_table_headers(headers):
+    return [re.sub(r"\s+", " ", str(h or "").strip().lower()) for h in (headers or [])]
+
+
+def _last_heading_text(page_record):
+    blocks = (page_record.get("content") or {}).get("structured_blocks") or []
+    last_h = None
+    for b in blocks:
+        if b.get("block_type") == "heading":
+            txt = html.unescape(str(b.get("text") or ""))
+            last_h = _clean_heading_text(txt)
+    return last_h
+
+
+def _table_ends_with_total(table_data):
+    rows = (table_data or {}).get("rows") or []
+    if not rows:
+        return False
+    first_cell = str(rows[-1][0] if rows[-1] else "").strip().lower()
+    return first_cell.startswith("total")
+
+
+def _page_starts_with_table(page_record):
+    blocks = (page_record.get("content") or {}).get("structured_blocks") or []
+    for b in blocks:
+        btype = b.get("block_type")
+        if btype in ("image_placeholder",):
+            continue
+        return btype == "table_markdown"
+    return False
+
+
+def detect_cross_page_table_continuation(prev_page_record, cur_page_record):
+    """Detect whether cur_page_record's leading table continues prev_page_record's trailing table.
+
+    Uses purely generic structural evidence:
+      1. cur_page_record begins with a table_markdown block (no preceding heading on current page).
+      2. prev_page_record ends its table list with matching normalized column headers.
+      3. prev_page_record's trailing table does not already terminate with a Total row.
+    """
+    if not prev_page_record or not cur_page_record:
+        return None
+    if not _page_starts_with_table(cur_page_record):
+        return None
+    prev_tables = (prev_page_record.get("content") or {}).get("local_tables") or []
+    cur_tables = (cur_page_record.get("content") or {}).get("local_tables") or []
+    if not prev_tables or not cur_tables:
+        return None
+    prev_tbl = prev_tables[-1]
+    cur_tbl = cur_tables[0]
+    prev_h = _normalize_table_headers(prev_tbl.get("headers"))
+    cur_h = _normalize_table_headers(cur_tbl.get("headers"))
+    if not prev_h or len(prev_h) != len(cur_h) or prev_h != cur_h:
+        return None
+    if _table_ends_with_total(prev_tbl):
+        return None
+    prev_pg = int(prev_page_record["physical_page_number"])
+    cur_pg = int(cur_page_record["physical_page_number"])
+    doc_id = cur_page_record.get("document_id") or prev_page_record.get("document_id")
+    prev_t_idx = int(prev_tbl.get("table_index", len(prev_tables) - 1))
+    cur_t_idx = int(cur_tbl.get("table_index", 0))
+    group_id = prev_tbl.get("continued_table_group_id") or (
+        f"tblgrp_{make_deterministic_id(doc_id, prev_pg, prev_t_idx, 'cont')}"
+    )
+    return {
+        "group_id": group_id,
+        "from_page": prev_pg,
+        "from_table_index": prev_t_idx,
+        "to_page": cur_pg,
+        "to_table_index": cur_t_idx,
+        "matched_headers": list(prev_tbl.get("headers") or []),
+        "inherited_section_title": _last_heading_text(prev_page_record),
+    }
 
 
 def chunk_local_table(
@@ -402,7 +615,12 @@ def chunk_local_table(
         (page_record.get("unit_metadata") or {}).get("sheet_name")
     )
     table_explicit_title = table_data.get("table_title") or table_data.get("title")
-    title = table_explicit_title or inferred_title or section_title
+    title = (
+        table_explicit_title
+        or inferred_title
+        or section_title
+        or page_record.get("previous_section_title")
+    )
 
     # Detect printed unit token from table_data, first header, or table title without domain-specific rules
     units = table_data.get("units") or table_data.get("unit_hint") or None
@@ -445,23 +663,57 @@ def chunk_local_table(
         row_groups = [rows[i : i + rows_per_chunk] for i in range(0, len(rows), rows_per_chunk)]
         ctype = "table_row_group"
 
+    resolved_headers, grouped_headers = _disambiguate_grouped_headers(headers, rows, units=units)
+    context_paragraph = _extract_table_context_paragraph(page_record, table_pos_index)
+    cont_meta = table_data.get("cross_page_continuation") if isinstance(table_data.get("cross_page_continuation"), dict) else None
+    cont_from = table_data.get("continued_table_from_page")
+    cont_to = table_data.get("continued_table_to_page")
+    cont_gid = table_data.get("continued_table_group_id")
+    if cont_meta:
+        cont_gid = cont_gid or cont_meta.get("logical_table_id")
+        if cont_from is None:
+            cont_from = cont_meta.get("continued_from_page")
+        if cont_to is None:
+            cont_to = cont_meta.get("continued_to_page")
+
+    continuation_note = None
+    src_page_positions = [pg]
+    if cont_from is not None:
+        src_page_positions = [int(cont_from), pg]
+        continuation_note = f"Continued from PDF page {cont_from} (header repeated; group {cont_gid})"
+    elif cont_to is not None:
+        src_page_positions = [pg, int(cont_to)]
+        continuation_note = f"Continues onto PDF page {cont_to} (group {cont_gid})"
+
+    context_note = None
+    if context_paragraph:
+        cp_clean = re.sub(r"\s+", " ", context_paragraph).strip()
+        if len(cp_clean) <= 280:
+            context_note = cp_clean
+        else:
+            # Keep the concluding sentence(s) that directly introduce the table
+            sents = _split_sentences(cp_clean)
+            context_note = sents[-1] if sents else cp_clean[-280:]
+
     chunks = []
     total_parts = len(row_groups)
     for idx, rg in enumerate(row_groups, 1):
         txt = _format_table_chunk_text(
             title,
-            headers,
+            resolved_headers,
             rg,
             units,
             footnotes,
             idx,
             total_parts,
             sheet_name=sheet_name,
+            context_note=context_note,
+            continuation_note=continuation_note,
         )
         cid = "chk_" + make_deterministic_id(CHUNKING_VERSION, doc_id, pg, "table", parent_id, idx)
         rel_dict = {
             "table_index": tbl_idx,
-            "headers_repeated": headers,
+            "headers_repeated": resolved_headers,
             "part_index": idx,
             "total_parts": total_parts,
             "row_count_in_chunk": len(rg),
@@ -469,8 +721,29 @@ def chunk_local_table(
             "units": units,
             "footnotes": footnotes,
         }
+        if grouped_headers:
+            rel_dict["original_headers"] = headers
+            rel_dict["grouped_headers"] = grouped_headers
+        if context_paragraph:
+            rel_dict["context_paragraph"] = context_paragraph
         if sheet_name:
             rel_dict["sheet_name"] = sheet_name
+        if cont_gid:
+            rel_dict["continued_table_group_id"] = cont_gid
+            rel_dict["table_continuation_group_id"] = cont_gid
+            rel_dict["is_continuation"] = cont_from is not None
+            rel_dict["header_repeated"] = bool(cont_meta.get("matched_headers")) if cont_meta else (cont_from is not None)
+            rel_dict["source_page_positions"] = src_page_positions
+            rel_dict["continuation_from_page"] = cont_from
+            rel_dict["continuation_to_page"] = cont_to
+        if cont_from is not None:
+            rel_dict["continued_table_from_page"] = cont_from
+        if cont_to is not None:
+            rel_dict["continued_table_to_page"] = cont_to
+        if cont_meta:
+            rel_dict["cross_page_continuation"] = cont_meta
+        if table_data.get("timeline_row_provenance"):
+            rel_dict["timeline_row_provenance"] = table_data["timeline_row_provenance"]
         chunks.append({
             "chunk_id": cid,
             "parent_id": parent_id,
@@ -493,13 +766,32 @@ def chunk_local_table(
     return chunks
 
 
-def _format_visual_group_text(vis_title, layout_kind, axes_obj, elements, tables, relationships, uncertain_items):
-    """Render structured visual elements, tables, axes, and relationships into a coherent chunk body."""
+def _format_visual_group_text(
+    vis_title,
+    layout_kind,
+    axes_obj,
+    elements,
+    tables,
+    relationships,
+    uncertain_items,
+    sections=None,
+    connectors=None,
+    page_refs=None,
+    timeline_structure=None,
+):
+    """Render structured visual elements, sections, connectors, tables, axes, and relationships into a coherent chunk body."""
     lines = []
     if vis_title:
         lines.append(f"Visual Title: {vis_title}")
     if layout_kind:
         lines.append(f"Visual Type: {layout_kind}")
+    if isinstance(page_refs, dict) and page_refs.get("pdf_page_position") is not None:
+        pdf_p = page_refs["pdf_page_position"]
+        prt_p = page_refs.get("printed_page_number")
+        if prt_p is not None and str(prt_p) != str(pdf_p):
+            lines.append(f"Page References: PDF page position {pdf_p}, Printed page number {prt_p}")
+        elif prt_p is not None:
+            lines.append(f"Page References: PDF page position {pdf_p}, Printed page number {prt_p}")
 
     if axes_obj:
         if axes_obj.get("units"):
@@ -523,6 +815,33 @@ def _format_visual_group_text(vis_title, layout_kind, axes_obj, elements, tables
         )
         lines.append(t_txt)
 
+    if sections:
+        lines.append("Sections:")
+        for sec in sections:
+            stitle = sec.get("section_title") or sec.get("container_id") or sec.get("section_id")
+            cids = sec.get("contained_element_ids") or []
+            lines.append(f"  - [{sec.get('section_id')}] {stitle} | container={sec.get('container_id')} | elements={cids}")
+
+    if isinstance(timeline_structure, dict) and timeline_structure.get("timeline"):
+        lines.append("Timeline Hierarchy:")
+        doc_lvl = timeline_structure.get("document_level") or {}
+        if doc_lvl.get("reporting_period"):
+            lines.append(f"  Reporting Period: {doc_lvl['reporting_period']}")
+        for grp in timeline_structure["timeline"]:
+            lines.append(f"  Month/Period: {grp.get('period')} (order={grp.get('period_order')})")
+            for ev in grp.get("events") or []:
+                ic_desc = ", ".join(
+                    (ic.get("description") or ic.get("color_family") or "icon")
+                    for ic in (ev.get("icons") or [])
+                )
+                ic_part = f" | icons=[{ic_desc}]" if ic_desc else " | icons=[]"
+                conf_part = f" | uncertainty={ev['uncertainty']}" if ev.get("uncertainty") else ""
+                lines.append(
+                    f"    - [{ev.get('event_id')}] pos={ev.get('position')} ord={ev.get('vertical_order')} "
+                    f"conn={bool((ev.get('connector') or {}).get('connected_to_timeline'))}{ic_part}{conf_part}: "
+                    f"{ev.get('text')}"
+                )
+
     if elements:
         lines.append("Visual Elements:")
         for el in elements:
@@ -533,6 +852,7 @@ def _format_visual_group_text(vis_title, layout_kind, axes_obj, elements, tables
             desc = el.get("description_or_label")
             period = el.get("period_or_context")
             spat = el.get("spatial_relationship")
+            cid = el.get("container_id")
             parts = [f"[{el.get('element_id')}:{etype}]"]
             if etxt:
                 parts.append(str(etxt).replace("\n", " "))
@@ -542,18 +862,33 @@ def _format_visual_group_text(vis_title, layout_kind, axes_obj, elements, tables
                 parts.append(f"| desc={desc}")
             if period:
                 parts.append(f"| period={period}")
+            if cid:
+                parts.append(f"| container={cid}")
             if spat:
                 parts.append(f"| pos={spat}")
             if el.get("uncertainty"):
                 parts.append(f"| uncertain={el['uncertainty']}")
             lines.append("  - " + " ".join(parts))
 
+    if connectors:
+        lines.append("Connectors:")
+        for c in connectors:
+            unres = c.get("unresolved_endpoints") or []
+            unres_note = f" | unresolved={unres}" if unres else ""
+            lines.append(
+                f"  - [{c.get('connector_id')}:{c.get('connector_type')}] "
+                f"{c.get('source_element_id')} -> {c.get('target_element_id')} "
+                f"(dir={c.get('direction')}{unres_note})"
+            )
+
     if relationships:
         lines.append("Relationships:")
         el_map = {e.get("element_id"): (e.get("exact_text") or e.get("description_or_label") or e.get("element_id")) for e in elements}
         for r in relationships:
-            src_lbl = str(el_map.get(r.get("source_id"), r.get("source_id"))).replace("\n", " ")[:60]
-            tgt_lbl = str(el_map.get(r.get("target_id"), r.get("target_id"))).replace("\n", " ")[:60]
+            sid = r.get("source_id")
+            tid = r.get("target_id")
+            src_lbl = f"[{sid}] {str(el_map.get(sid, sid)).replace(chr(10), ' ')[:55]}" if sid else "None"
+            tgt_lbl = f"[{tid}] {str(el_map.get(tid, tid)).replace(chr(10), ' ')[:55]}" if tid else "None"
             lines.append(f"  - {src_lbl} --[{r.get('relationship_type')}]--> {tgt_lbl}")
 
     if uncertain_items:
@@ -604,8 +939,17 @@ def chunk_visual_reconstructions(page_record, section_title, section_path, max_e
         # Deduplicate prose/headings already captured verbatim in ocr_extracted_markdown on mixed full-page sidecars
         kept_els = []
         kept_ids = set()
+        seen_raw_eids = set()
         for el in (vr.get("visual_elements") or []):
-            eid = el.get("element_id") or f"el_{len(kept_els)+1}"
+            raw_eid = str(el.get("element_id") or f"el_{len(kept_els)+1:02d}").strip()
+            eid = raw_eid
+            if eid in seen_raw_eids:
+                suffix = 2
+                while f"{raw_eid}_{suffix}" in seen_raw_eids:
+                    suffix += 1
+                eid = f"{raw_eid}_{suffix}"
+                el = dict(el, element_id=eid)
+            seen_raw_eids.add(eid)
             etype = el.get("element_type")
             etxt_norm = re.sub(r"\s+", " ", str(el.get("exact_text") or "").strip()).lower()
             if (
@@ -621,12 +965,16 @@ def chunk_visual_reconstructions(page_record, section_title, section_path, max_e
                 })
                 continue
             kept_els.append(el)
-            kept_ids.add(el.get("element_id"))
+            kept_ids.add(eid)
 
-        # Respect table deduplication policy: drop Gemini table if already represented in local_tables
+        # Respect table deduplication policy: drop Gemini table only if local_tables has a non-collapsed table
+        has_structured_local_table = any(
+            len(t.get("headers") or []) > 1 or len(t.get("rows") or []) > 1
+            for t in local_tables
+        )
         kept_tables = []
         for t_i, gtbl in enumerate(vr.get("tables") or []):
-            if local_tables:
+            if has_structured_local_table:
                 excluded_vis_elements.append({
                     "source_element_id": f"p{pg:03d}_{sidecar_id}_tbl_{t_i}",
                     "element_type": "gemini_table",
@@ -637,8 +985,21 @@ def chunk_visual_reconstructions(page_record, section_title, section_path, max_e
 
         kept_rels = [
             r for r in (vr.get("relationships") or [])
-            if (not kept_ids) or (r.get("source_id") in kept_ids or r.get("target_id") in kept_ids)
+            if (not kept_ids) or (
+                (r.get("source_id") is None or r.get("source_id") in kept_ids)
+                and (r.get("target_id") is None or r.get("target_id") in kept_ids)
+            )
         ]
+        external_table_links = [
+            r for r in (vr.get("relationships") or [])
+            if kept_ids and (
+                (r.get("source_id") in kept_ids and r.get("target_id") and r.get("target_id") not in kept_ids)
+                or (r.get("target_id") in kept_ids and r.get("source_id") and r.get("source_id") not in kept_ids)
+            )
+        ]
+        vr_connectors = list(vr.get("connectors") or [])
+        vr_sections = list(vr.get("sections") or [])
+        vr_alignment = vr.get("alignment_groups") or {}
 
         # Derive visual title cleanly
         vis_title = None
@@ -654,14 +1015,204 @@ def chunk_visual_reconstructions(page_record, section_title, section_path, max_e
 
         ctype = _classify_visual_chunk_type(vr.get("expected_kind"))
         uncertains = list(vr.get("uncertain_items") or [])
-        quality = _page_quality_metadata(page_record, uncertain_override=bool(uncertains), extra_flags=uncertains)
+        uncertain_rels = [
+            r for r in kept_rels
+            if r.get("relationship_type") == "uncertain" or r.get("target_id") is None or r.get("source_id") is None
+        ]
+        has_unres_conn = any(bool(c.get("unresolved_endpoints")) for c in vr_connectors)
+        quality = _page_quality_metadata(
+            page_record,
+            uncertain_override=bool(uncertains or uncertain_rels or has_unres_conn),
+            extra_flags=uncertains,
+        )
 
         bboxes = []
         if vr.get("crop_bbox_px"):
             bboxes.append({"crop_bbox_px": vr["crop_bbox_px"], "coord_system": vr.get("page_coordinate_system")})
+        for el in kept_els:
+            bb_entry = {
+                "element_id": el.get("element_id"),
+                "element_type": el.get("element_type"),
+                "container_id": el.get("container_id"),
+                "spatial_relationship": el.get("spatial_relationship"),
+            }
+            if el.get("bbox_px") is not None:
+                bb_entry["bbox_px"] = el["bbox_px"]
+            if el.get("bbox_normalized") is not None or el.get("bounding_box") is not None:
+                bb_entry["bbox_normalized"] = el.get("bbox_normalized") or el.get("bounding_box")
+            if el.get("width_px") is not None:
+                bb_entry["width_px"] = el["width_px"]
+            if el.get("height_px") is not None:
+                bb_entry["height_px"] = el["height_px"]
+            if el.get("relative_position_section") is not None:
+                bb_entry["relative_position_section"] = el["relative_position_section"]
+            if el.get("visual_properties") is not None:
+                bb_entry["visual_properties"] = el["visual_properties"]
+            bboxes.append(bb_entry)
 
         # Skip emitting a content-free visual stub when all visual elements/tables were deduplicated
         if not kept_els and not kept_tables and not attached_axes and not uncertains:
+            continue
+
+        # If a structured KPI hierarchy is present, emit coherent KPI overview + per-KPI chunks
+        kpi_struct = vr.get("kpi_structure")
+        if isinstance(kpi_struct, dict) and kpi_struct.get("kpis"):
+            el_by_id = {e.get("element_id"): e for e in kept_els}
+            bb_by_id = {b.get("element_id"): b for b in bboxes if b.get("element_id")}
+            page_refs = source_refs.get("page_references") or kpi_struct.get("page_references")
+            mh = kpi_struct.get("main_heading") or {}
+            so = kpi_struct.get("strategic_objective") or {}
+
+            # 1. Overview / Strategic Objective chunk
+            ov_ids = []
+            if mh.get("element_id"):
+                ov_ids.append(mh["element_id"])
+            if (kpi_struct.get("intro_paragraph") or {}).get("element_id"):
+                ov_ids.append(kpi_struct["intro_paragraph"]["element_id"])
+            if so.get("element_id"):
+                ov_ids.extend(so.get("icon_element_ids") or [])
+                ov_ids.append(so["element_id"])
+                if so.get("description_element_id"):
+                    ov_ids.append(so["description_element_id"])
+            for col in (kpi_struct.get("intro_columns") or []):
+                if col.get("element_id"):
+                    ov_ids.append(col["element_id"])
+            for fn in (kpi_struct.get("source_attributions") or []):
+                if fn.get("element_id"):
+                    ov_ids.append(fn["element_id"])
+
+            ov_id_set = set(ov_ids)
+            ov_els = [el_by_id[eid] for eid in ov_ids if eid in el_by_id]
+            ov_rels = [r for r in kept_rels if r.get("source_id") in ov_id_set and r.get("target_id") in ov_id_set]
+            ov_lines = []
+            if mh.get("text"):
+                ov_lines.append(f"Visual Title: {mh['text']}")
+            if isinstance(page_refs, dict) and page_refs.get("pdf_page_position") is not None:
+                ov_lines.append(
+                    f"Page References: PDF page position {page_refs['pdf_page_position']}, "
+                    f"Printed page number {page_refs.get('printed_page_number')}"
+                )
+            if (kpi_struct.get("intro_paragraph") or {}).get("text"):
+                ov_lines.append(f"Introduction: {kpi_struct['intro_paragraph']['text']}")
+            if so.get("title"):
+                ov_lines.append(f"Strategic Objective: {so['title']}")
+                if so.get("description"):
+                    ov_lines.append(f"Objective Description: {so['description']}")
+            for idx_c, col in enumerate(kpi_struct.get("intro_columns") or [], 1):
+                if col.get("text"):
+                    ov_lines.append(f"Intro Column {idx_c}: {col['text']}")
+            for fn in (kpi_struct.get("source_attributions") or []):
+                if fn.get("text"):
+                    ov_lines.append(f"Source Attribution: {fn['text']}")
+            ov_txt = "\n".join(ov_lines)
+            ov_bboxes = [bb_by_id[eid] for eid in ov_ids if eid in bb_by_id]
+            ov_src_ids = [f"p{pg:03d}_{sidecar_id}_{eid}" for eid in ov_ids]
+            ov_sec_path = [x for x in (mh.get("text"), so.get("title")) if x]
+            chunks.append({
+                "chunk_id": "chk_" + make_deterministic_id(CHUNKING_VERSION, doc_id, pg, "visual", parent_id, "kpi_overview"),
+                "parent_id": parent_id,
+                "document_id": doc_id,
+                "content_type": "visual",
+                "chunk_type": "kpi_overview",
+                "content": ov_txt,
+                "wordpiece_count": count_wordpieces(ov_txt),
+                "section_title": mh.get("text") or vis_title or section_title,
+                "section_path": ov_sec_path or list(section_path),
+                "page_numbers": [pg],
+                "source_element_ids": ov_src_ids,
+                "source_references": source_refs,
+                "bounding_boxes": ov_bboxes,
+                "relationships": {
+                    "region_id": reg_id,
+                    "visual_edges": ov_rels,
+                    "kpi_hierarchy": ov_sec_path,
+                },
+                "quality_status": _page_quality_metadata(page_record),
+                "extraction_provenance": ext_prov,
+                "chunking_version": CHUNKING_VERSION,
+            })
+
+            # 2. One coherent chunk per KPI
+            for k_idx, kpi in enumerate(kpi_struct["kpis"], 1):
+                k_ids = list(kpi.get("element_ids") or [])
+                k_id_set = set(k_ids)
+                k_rels = [
+                    r for r in kept_rels
+                    if r.get("source_id") in k_id_set and r.get("target_id") in k_id_set
+                ]
+                parent_links = [
+                    r for r in kept_rels
+                    if r.get("target_id") in k_id_set and r.get("source_id") not in k_id_set
+                ]
+                k_discs = list(kpi.get("discrepancies") or [])
+                k_lines = []
+                hier_path = [x for x in (mh.get("text"), so.get("title"), kpi.get("title")) if x]
+                if hier_path:
+                    k_lines.append("KPI Hierarchy: " + " -> ".join(hier_path))
+                if isinstance(page_refs, dict) and page_refs.get("pdf_page_position") is not None:
+                    k_lines.append(
+                        f"Page References: PDF page position {page_refs['pdf_page_position']}, "
+                        f"Printed page number {page_refs.get('printed_page_number')}"
+                    )
+                if kpi.get("definition"):
+                    k_lines.append(f"Definition: {kpi['definition']}")
+                if kpi.get("metric_label"):
+                    k_lines.append(f"Metric Label: {kpi['metric_label']}")
+                for kv in (kpi.get("values") or []):
+                    k_lines.append(f"Value ({kv.get('period')}): {kv.get('value')}")
+                if kpi.get("explanation"):
+                    k_lines.append(f"Explanation: {kpi['explanation']}")
+                for disc in k_discs:
+                    k_lines.append(
+                        f"Recorded Discrepancy ({disc.get('period')}): Chart ({disc.get('chart_element_id')}) "
+                        f"displays {disc.get('chart_value')}; Explanatory text ({disc.get('prose_element_id')}) "
+                        f"states {disc.get('prose_value')}. Both original values preserved."
+                    )
+                for fn in (kpi_struct.get("source_attributions") or []):
+                    ftxt = str(fn.get("text") or "").strip()
+                    if ftxt:
+                        if ftxt.lower().startswith("source:"):
+                            k_lines.append(ftxt)
+                        else:
+                            k_lines.append(f"Source: {ftxt}")
+
+                k_txt = "\n".join(k_lines)
+                k_bboxes = [bb_by_id[eid] for eid in k_ids if eid in bb_by_id]
+                k_src_ids = [f"p{pg:03d}_{sidecar_id}_{eid}" for eid in k_ids]
+                k_quality = _page_quality_metadata(
+                    page_record,
+                    uncertain_override=bool(k_discs),
+                    extra_flags=[
+                        f"Numerical discrepancy ({d['period']}): chart={d['chart_value']} vs prose={d['prose_value']}"
+                        for d in k_discs
+                    ],
+                )
+                chunks.append({
+                    "chunk_id": "chk_" + make_deterministic_id(CHUNKING_VERSION, doc_id, pg, "visual", parent_id, f"kpi_{k_idx:02d}"),
+                    "parent_id": parent_id,
+                    "document_id": doc_id,
+                    "content_type": "visual",
+                    "chunk_type": "kpi_group",
+                    "content": k_txt,
+                    "wordpiece_count": count_wordpieces(k_txt),
+                    "section_title": kpi.get("title") or section_title,
+                    "section_path": hier_path,
+                    "page_numbers": [pg],
+                    "source_element_ids": k_src_ids,
+                    "source_references": source_refs,
+                    "bounding_boxes": k_bboxes,
+                    "relationships": {
+                        "region_id": reg_id,
+                        "visual_edges": k_rels,
+                        "parent_links": parent_links,
+                        "kpi_hierarchy": hier_path,
+                        "period_values": kpi.get("values") or [],
+                        "discrepancies": k_discs,
+                    },
+                    "quality_status": k_quality,
+                    "extraction_provenance": ext_prov,
+                    "chunking_version": CHUNKING_VERSION,
+                })
             continue
 
         # Keep cohesive small/medium visuals together; split oversized multi-chart sidecars at logical chart boundaries
@@ -687,6 +1238,21 @@ def chunk_visual_reconstructions(page_record, section_title, section_path, max_e
 
         total_parts = len(sub_groups)
         for idx, (s_els, s_tbls, s_rels, s_title) in enumerate(sub_groups, 1):
+            s_el_ids = {e.get("element_id") for e in s_els}
+            s_conns = [
+                c for c in vr_connectors
+                if (
+                    (isinstance(c.get("source_element_id"), str) and c.get("source_element_id") in s_el_ids)
+                    or (isinstance(c.get("target_element_id"), str) and c.get("target_element_id") in s_el_ids)
+                    or (isinstance(c.get("source_element_id"), list) and any(x in s_el_ids for x in c["source_element_id"]))
+                    or (isinstance(c.get("target_element_id"), list) and any(x in s_el_ids for x in c["target_element_id"]))
+                    or total_parts == 1
+                )
+            ]
+            s_secs = vr_sections if total_parts == 1 else [
+                sec for sec in vr_sections
+                if sec.get("container_id") in s_el_ids or any(cid in s_el_ids for cid in (sec.get("contained_element_ids") or []))
+            ]
             txt = _format_visual_group_text(
                 s_title,
                 vr.get("expected_kind"),
@@ -695,6 +1261,10 @@ def chunk_visual_reconstructions(page_record, section_title, section_path, max_e
                 [gt for _, gt in s_tbls],
                 s_rels,
                 uncertains,
+                sections=s_secs,
+                connectors=s_conns,
+                page_refs=source_refs.get("page_references"),
+                timeline_structure=vr.get("timeline_structure") if total_parts == 1 else None,
             )
             src_ids = [f"p{pg:03d}_{sidecar_id}_{e.get('element_id')}" for e in s_els]
             for t_i, _gt in s_tbls:
@@ -722,6 +1292,11 @@ def chunk_visual_reconstructions(page_record, section_title, section_path, max_e
                 "relationships": {
                     "region_id": reg_id,
                     "visual_edges": s_rels,
+                    "external_links": external_table_links if total_parts == 1 else [],
+                    "connectors": s_conns,
+                    "sections": s_secs,
+                    "alignment_groups": vr_alignment if total_parts == 1 else {},
+                    "uncertain_relationships": [r for r in s_rels if r.get("relationship_type") == "uncertain" or r.get("target_id") is None],
                     "part_index": idx,
                     "total_parts": total_parts,
                 },
@@ -733,19 +1308,80 @@ def chunk_visual_reconstructions(page_record, section_title, section_path, max_e
     return chunks, excluded_vis_elements
 
 
+def enrich_tables_with_timeline(local_tables, reconstructed_timeline):
+    """Populate empty timeline columns on structured tables from verified reconstructed_timeline bars."""
+    if not local_tables or not isinstance(reconstructed_timeline, dict):
+        return local_tables
+    bars = reconstructed_timeline.get("bars") or []
+    if not bars:
+        return local_tables
+
+    enriched = []
+    for tbl in local_tables:
+        t_copy = dict(tbl)
+        hdrs = list(t_copy.get("headers") or [])
+        rows = [list(r) for r in (t_copy.get("rows") or [])]
+        if hdrs and rows and t_copy.get("timeline_group_header"):
+            tl_col = len(hdrs) - 1
+            prov = list(t_copy.get("timeline_row_provenance") or [])
+            seen_rows = {p.get("row_index") for p in prov if isinstance(p, dict)}
+            for bar in bars:
+                r_idx = bar.get("row_index")
+                sy = bar.get("start_year")
+                ey = bar.get("end_year")
+                if not isinstance(r_idx, int) or not (0 <= r_idx < len(rows)) or not sy or not ey:
+                    continue
+                if len(rows[r_idx]) <= tl_col:
+                    continue
+                row_prefix = " | ".join(str(c).strip() for c in rows[r_idx][:3] if str(c).strip())
+                bar_lbl = str(bar.get("matrix_row") or "").strip()
+                if bar_lbl and row_prefix and bar_lbl != row_prefix:
+                    continue
+                if not str(rows[r_idx][tl_col] or "").strip():
+                    rows[r_idx][tl_col] = f"{sy}–{ey}"
+                if r_idx not in seen_rows:
+                    seen_rows.add(r_idx)
+                    prov.append({
+                        "row_index": r_idx,
+                        "matrix_row": row_prefix,
+                        "start_year": str(sy),
+                        "end_year": str(ey),
+                        "legend_category": bar.get("legend_category"),
+                        "bounding_box": bar.get("bounding_box"),
+                        "verification_status": bar.get("verification_status"),
+                    })
+            t_copy["rows"] = rows
+            if prov:
+                t_copy["timeline_row_provenance"] = prov
+        enriched.append(t_copy)
+    return enriched
+
+
 def chunk_single_page(page_record, max_text_wordpieces=DEFAULT_MAX_TEXT_WORDPIECES):
     """Route every element of a single canonical page into Text, Table, Visual, or Unknown chunks."""
     doc_id = page_record.get("document_id")
     pg = int(page_record["physical_page_number"])
     content_obj = page_record.get("content") or {}
     blocks = content_obj.get("structured_blocks") or []
-    local_tables = content_obj.get("local_tables") or []
+    local_tables = enrich_tables_with_timeline(
+        content_obj.get("local_tables") or [],
+        page_record.get("reconstructed_timeline") or content_obj.get("reconstructed_timeline"),
+    )
     vrecs = page_record.get("gemini_reconstructions") or []
     has_verified_vision = len(vrecs) > 0
+    has_full_kpi_vision = any(isinstance(v.get("kpi_structure"), dict) and v["kpi_structure"].get("kpis") for v in vrecs)
+    multi_col_structs = [
+        (v, v["multicolumn_structure"]) for v in vrecs
+        if isinstance(v.get("multicolumn_structure"), dict)
+        and v["multicolumn_structure"].get("cross_column_continuations")
+        and v["multicolumn_structure"].get("sections")
+    ]
+    has_cross_col_vision = len(multi_col_structs) > 0
 
     examined_elements = []
     excluded_elements = []
     section_groups = []
+    table_sections_by_pos = []
     unknown_blocks = []
 
     current_sec_title = None
@@ -770,6 +1406,21 @@ def chunk_single_page(page_record, max_text_wordpieces=DEFAULT_MAX_TEXT_WORDPIEC
         elem_id = f"p{pg:03d}_blk_{bidx:03d}"
         examined_elements.append({"source_element_id": elem_id, "element_type": btype})
 
+        if has_full_kpi_vision and btype in ("heading", "paragraph", "bullet_or_ocr_list"):
+            excluded_elements.append({
+                "source_element_id": elem_id,
+                "element_type": btype,
+                "reason": "replaced_by_structured_kpi_visual_reconstruction",
+            })
+            continue
+        if has_cross_col_vision and btype in ("heading", "paragraph", "bullet_or_ocr_list"):
+            excluded_elements.append({
+                "source_element_id": elem_id,
+                "element_type": btype,
+                "reason": "replaced_by_column_ordered_visual_reconstruction",
+            })
+            continue
+
         if btype == "heading":
             clean_h = _clean_heading_text(b.get("text"))
             current_sec_title = clean_h
@@ -784,6 +1435,7 @@ def chunk_single_page(page_record, max_text_wordpieces=DEFAULT_MAX_TEXT_WORDPIEC
                 current_group["blocks"].append(b)
 
         elif btype == "table_markdown":
+            table_sections_by_pos.append((current_sec_title, list(current_sec_path)))
             if local_tables:
                 excluded_elements.append({
                     "source_element_id": elem_id,
@@ -830,16 +1482,111 @@ def chunk_single_page(page_record, max_text_wordpieces=DEFAULT_MAX_TEXT_WORDPIEC
             unknown_blocks.append((elem_id, b))
 
     # Build Text Chunks (Method A)
-    active_groups = [g for g in section_groups if g["blocks"]]
-    text_chunks = chunk_text_groups(page_record, active_groups, max_wordpieces=max_text_wordpieces)
+    if has_cross_col_vision:
+        text_chunks = []
+        vr_mc, mc_struct = multi_col_structs[0]
+        mc_sid = vr_mc["sidecar_id"]
+        mc_rels = vr_mc.get("relationships") or []
+        mc_els_by_id = {e.get("element_id"): e for e in (vr_mc.get("visual_elements") or []) if e.get("element_id")}
+        cont_map = {
+            c["from_element_id"]: c["to_element_id"]
+            for c in (mc_struct.get("cross_column_continuations") or [])
+        }
+        src_refs_mc, ext_prov_mc = _base_provenance(page_record, [vr_mc])
+        q_mc = _page_quality_metadata(page_record)
+        for sec in (mc_struct.get("sections") or []):
+            h_eid = sec.get("heading_element_id")
+            h_txt = sec.get("heading")
+            p_items = sec.get("paragraph_elements") or []
+            if not p_items:
+                continue
+            sec_eids = ([h_eid] if h_eid else []) + [p["element_id"] for p in p_items]
+            body_parts = []
+            skip_eids = set()
+            for idx_p, p in enumerate(p_items):
+                peid = p["element_id"]
+                if peid in skip_eids:
+                    continue
+                ptxt = str(p.get("text") or "").strip()
+                if peid in cont_map:
+                    nxt_eid = cont_map[peid]
+                    nxt_p = next((x for x in p_items[idx_p + 1 :] if x["element_id"] == nxt_eid), None)
+                    if nxt_p:
+                        nxt_txt = str(nxt_p.get("text") or "").strip()
+                        # Join cross-column split paragraph (if right col has multiple \n\n paragraphs, join the first one)
+                        nxt_split = nxt_txt.split("\n\n", 1)
+                        ptxt = f"{ptxt} {nxt_split[0]}".strip()
+                        if len(nxt_split) > 1:
+                            ptxt = f"{ptxt}\n\n{nxt_split[1]}"
+                        skip_eids.add(nxt_eid)
+                body_parts.append(ptxt)
+            full_txt = (f"Section: {h_txt}\n\n## {h_txt}\n\n" if h_txt else "") + "\n\n".join(body_parts)
+            sec_id_set = set(sec_eids)
+            sec_bboxes = []
+            for eid in sec_eids:
+                el_obj = mc_els_by_id.get(eid)
+                if el_obj:
+                    bb_e = {"element_id": eid, "element_type": el_obj.get("element_type")}
+                    if el_obj.get("bbox_px") is not None:
+                        bb_e["bbox_px"] = el_obj["bbox_px"]
+                    if el_obj.get("bbox_normalized") is not None or el_obj.get("bounding_box") is not None:
+                        bb_e["bbox_normalized"] = el_obj.get("bbox_normalized") or el_obj.get("bounding_box")
+                    sec_bboxes.append(bb_e)
+            sec_rels = [r for r in mc_rels if r.get("source_id") in sec_id_set and r.get("target_id") in sec_id_set]
+            parent_id = f"{doc_id}_p{pg:03d}_mc_{h_eid or 'sec'}"
+            cid = "chk_" + make_deterministic_id(CHUNKING_VERSION, doc_id, pg, "text", parent_id, 1)
+            text_chunks.append({
+                "chunk_id": cid,
+                "parent_id": parent_id,
+                "document_id": doc_id,
+                "content_type": "text",
+                "chunk_type": "text_section",
+                "content": full_txt,
+                "wordpiece_count": count_wordpieces(full_txt),
+                "section_title": h_txt,
+                "section_path": [h_txt] if h_txt else [],
+                "page_numbers": [pg],
+                "source_element_ids": [f"p{pg:03d}_{mc_sid}_{eid}" for eid in sec_eids],
+                "source_references": src_refs_mc,
+                "bounding_boxes": sec_bboxes,
+                "relationships": {
+                    "visual_edges": sec_rels,
+                    "cross_column_continuations": [
+                        c for c in (mc_struct.get("cross_column_continuations") or [])
+                        if c["from_element_id"] in sec_id_set and c["to_element_id"] in sec_id_set
+                    ],
+                    "ocr_corrections": mc_struct.get("ocr_corrections") or [],
+                },
+                "quality_status": q_mc,
+                "extraction_provenance": ext_prov_mc,
+                "chunking_version": CHUNKING_VERSION,
+            })
+    else:
+        active_groups = [g for g in section_groups if g["blocks"]]
+        text_chunks = chunk_text_groups(page_record, active_groups, max_wordpieces=max_text_wordpieces)
 
     # Build Table Chunks (Method B)
+    table_md_blocks = [b for b in blocks if b.get("block_type") == "table_markdown"]
     table_chunks = []
+    table_order_by_cid = {}
     for t_pos, tbl in enumerate(local_tables):
         t_idx = int(tbl.get("table_index", t_pos))
         elem_id = f"p{pg:03d}_tbl_{t_idx:03d}"
         examined_elements.append({"source_element_id": elem_id, "element_type": "local_table"})
-        table_chunks.extend(chunk_local_table(page_record, tbl, t_pos, current_sec_title, current_sec_path))
+        t_sec_title, t_sec_path = (
+            table_sections_by_pos[t_pos]
+            if t_pos < len(table_sections_by_pos)
+            else (current_sec_title, current_sec_path)
+        )
+        t_blk_idx = (
+            int(table_md_blocks[t_pos]["block_index"])
+            if t_pos < len(table_md_blocks)
+            else 10**6 + t_pos
+        )
+        t_built = chunk_local_table(page_record, tbl, t_pos, t_sec_title, t_sec_path)
+        for tc in t_built:
+            table_order_by_cid[tc["chunk_id"]] = t_blk_idx
+        table_chunks.extend(t_built)
 
     # Build Visual Chunks (Method C)
     for vr in vrecs:
@@ -883,7 +1630,21 @@ def chunk_single_page(page_record, max_text_wordpieces=DEFAULT_MAX_TEXT_WORDPIEC
             "chunking_version": CHUNKING_VERSION,
         })
 
-    all_page_chunks = text_chunks + table_chunks + visual_chunks + unknown_chunks
+    def _chunk_block_order(ch):
+        cid = ch.get("chunk_id")
+        if cid in table_order_by_cid:
+            return (table_order_by_cid[cid], int((ch.get("relationships") or {}).get("part_index") or 1), str(cid))
+        src_ids = ch.get("source_element_ids") or []
+        if src_ids:
+            m = re.search(r"_blk_(\d+)", str(src_ids[0]))
+            if m:
+                return (int(m.group(1)), int((ch.get("relationships") or {}).get("part_index") or 1), str(cid))
+        return (10**7, int((ch.get("relationships") or {}).get("part_index") or 1), str(cid))
+
+    interleaved_flow = sorted(text_chunks + table_chunks, key=_chunk_block_order)
+    all_page_chunks = interleaved_flow + visual_chunks + unknown_chunks
+    for r_ord, ch in enumerate(all_page_chunks, 1):
+        ch.setdefault("relationships", {})["reading_order_index"] = r_ord
     return all_page_chunks, examined_elements, excluded_elements
 
 
@@ -923,9 +1684,9 @@ def run_chunking_pipeline(
 
         if target_set is not None and pg not in target_set and out_pg_path.is_file():
             prev = json.loads(out_pg_path.read_text(encoding="utf-8"))
-            pg_chunks = prev["chunks"]
-            pg_examined = prev["examined_elements"]
-            pg_excluded = prev["excluded_elements"]
+            pg_chunks = prev.get("chunks") or []
+            pg_examined = prev.get("examined_elements") or []
+            pg_excluded = prev.get("excluded_elements") or []
         else:
             page_record = json.loads(pf.read_text(encoding="utf-8"))
             pg_chunks, pg_examined, pg_excluded = chunk_single_page(page_record, max_text_wordpieces=max_text_wordpieces)
@@ -982,186 +1743,6 @@ def run_chunking_pipeline(
     return summary
 
 
-def validate_chunking_output(
-    canonical_dir=DEFAULT_CANONICAL_DIR,
-    chunks_dir=DEFAULT_CHUNKS_DIR,
-):
-    """Run all Stage 10 validation checks including determinism, source accounting, and quality preservation."""
-    c_dir = resolve_project_path(canonical_dir)
-    out_dir = resolve_project_path(chunks_dir)
-
-    all_chunks_data = json.loads((out_dir / "all_chunks.json").read_text(encoding="utf-8"))
-    chunks = all_chunks_data["chunks"]
-    summary = json.loads((out_dir / "stage10_chunking_summary.json").read_text(encoding="utf-8"))
-
-    # Snapshot canonical page hashes before determinism/regeneration checks
-    canon_files = sorted((c_dir / "pages").glob("page_*.json"))
-    canon_hashes_before = {str(p): calculate_sha256(p) for p in canon_files}
-
-    chunk_ids = [c["chunk_id"] for c in chunks]
-    dup_ids = [cid for cid, cnt in Counter(chunk_ids).items() if cnt > 1]
-
-    # Collect every examined element and check every single one is chunked or explicitly excluded
-    represented_ids = set()
-    for ch in chunks:
-        represented_ids.update(ch.get("source_element_ids") or [])
-
-    excluded_ids = set()
-    examined_total = 0
-    for pg_file in sorted((out_dir / "pages").glob("page_*_chunks.json")):
-        pdata = json.loads(pg_file.read_text(encoding="utf-8"))
-        ex_set = {e["source_element_id"] for e in pdata["excluded_elements"]}
-        excluded_ids.update(ex_set)
-        for elem in pdata["examined_elements"]:
-            examined_total += 1
-            eid = elem["source_element_id"]
-            if eid not in represented_ids and eid not in ex_set:
-                # Track missing element
-                pass
-
-    unrepresented = []
-    missing_provenance = []
-    status_upgrade_violations = []
-    required_fields = {
-        "chunk_id", "parent_id", "document_id", "content_type", "chunk_type", "content",
-        "section_title", "section_path", "page_numbers", "source_element_ids",
-        "source_references", "bounding_boxes", "relationships", "quality_status",
-        "extraction_provenance", "chunking_version",
-    }
-    schema_errors = []
-
-    canon_status_by_pg = {}
-    for cf in canon_files:
-        cr = json.loads(cf.read_text(encoding="utf-8"))
-        canon_status_by_pg[cr["physical_page_number"]] = (cr.get("quality_and_uncertainty") or {}).get("extraction_status")
-
-    for ch in chunks:
-        missing_f = sorted(required_fields - set(ch.keys()))
-        if missing_f:
-            schema_errors.append((ch.get("chunk_id"), missing_f))
-        sref = ch.get("source_references") or {}
-        if not ch.get("page_numbers") or not sref.get("source_json_path") or not sref.get("canonical_image_path"):
-            missing_provenance.append(ch.get("chunk_id"))
-        pg0 = ch["page_numbers"][0]
-        if (ch.get("quality_status") or {}).get("extraction_status") != canon_status_by_pg.get(pg0):
-            status_upgrade_violations.append((ch["chunk_id"], pg0))
-
-    for pg_file in sorted((out_dir / "pages").glob("page_*_chunks.json")):
-        pdata = json.loads(pg_file.read_text(encoding="utf-8"))
-        ex_set = {e["source_element_id"] for e in pdata["excluded_elements"]}
-        for elem in pdata["examined_elements"]:
-            eid = elem["source_element_id"]
-            if eid not in represented_ids and eid not in ex_set:
-                unrepresented.append(eid)
-
-    # Repeatability & Determinism check (re-run chunking and verify exact same chunk IDs)
-    run_chunking_pipeline(canonical_dir=c_dir, output_dir=out_dir)
-    chunks_after_rerun = json.loads((out_dir / "all_chunks.json").read_text(encoding="utf-8"))["chunks"]
-    ids_after_rerun = [c["chunk_id"] for c in chunks_after_rerun]
-    deterministic_match = (chunk_ids == ids_after_rerun)
-
-    # Selective regeneration check (regenerate pages [14, 15, 110] and verify zero duplicates & same count)
-    run_chunking_pipeline(canonical_dir=c_dir, output_dir=out_dir, target_pages=[14, 15, 110])
-    chunks_after_regen = json.loads((out_dir / "all_chunks.json").read_text(encoding="utf-8"))["chunks"]
-    regen_no_dups = (len([c["chunk_id"] for c in chunks_after_regen]) == len({c["chunk_id"] for c in chunks_after_regen})) and (len(chunks_after_regen) == len(chunks))
-
-    # Unknown element preservation unit test (synthetic canonical record)
-    synthetic_page = {
-        "document_id": "testdoc001",
-        "physical_page_number": 999,
-        "page_id": "testdoc001_p999",
-        "source_selection": {
-            "source_stage": "test",
-            "source_json_path": "synthetic.json",
-            "source_json_sha256": "0" * 64,
-            "canonical_image_path": "synthetic.png",
-            "canonical_image_sha256": "0" * 64,
-        },
-        "quality_and_uncertainty": {"extraction_status": "PARTIAL", "visual_reconstruction_status": "NONE", "has_unresolved_uncertainty": True},
-        "content": {
-            "structured_blocks": [{"block_index": 1, "block_type": "custom_widget_xyz", "text": "Opaque widget content 42"}],
-            "local_tables": [],
-        },
-        "gemini_reconstructions": [],
-        "extraction_provenance": {},
-    }
-    unk_chunks, _, _ = chunk_single_page(synthetic_page)
-    unknown_preserved_ok = (
-        len(unk_chunks) == 1
-        and unk_chunks[0]["content_type"] == "unknown"
-        and unk_chunks[0]["quality_status"]["classification_uncertain"] is True
-        and "Opaque widget content 42" in unk_chunks[0]["content"]
-    )
-
-    canon_unchanged = all(calculate_sha256(Path(p)) == h for p, h in canon_hashes_before.items())
-
-    # Content-structure assertions across the actual canonical dataset
-    p110_tbls = [c for c in chunks if c["page_numbers"] == [110] and c["content_type"] == "table"]
-    small_tables_whole = len(p110_tbls) == 2 and all(c["chunk_type"] == "table_full" for c in p110_tbls)
-
-    p144_tbls = [c for c in chunks if c["page_numbers"] == [144] and c["content_type"] == "table"]
-    large_table_headers_ok = (
-        len(p144_tbls) > 1
-        and all(c["chunk_type"] == "table_row_group" and "Columns:" in c["content"] and c["relationships"]["headers_repeated"] for c in p144_tbls)
-    )
-
-    p49_types = {c["content_type"] for c in chunks if c["page_numbers"] == [49]}
-    mixed_page_routing_ok = {"text", "table", "visual"}.issubset(p49_types)
-
-    p48_vis = [c for c in chunks if c["page_numbers"] == [48] and c["content_type"] == "visual"]
-    charts_preserve_axes_legend = bool(p48_vis) and ("X-Axis Labels:" in p48_vis[0]["content"] and "Legend:" in p48_vis[0]["content"])
-
-    p108_vis = [c for c in chunks if c["page_numbers"] == [108] and c["content_type"] == "visual"]
-    diagrams_preserve_nodes_links = bool(p108_vis) and ("Relationships:" in p108_vis[0]["content"] and len(p108_vis[0]["relationships"]["visual_edges"]) >= 8)
-
-    p7_vis = [c for c in chunks if c["page_numbers"] == [7] and c["content_type"] == "visual"]
-    infographics_grouped_ok = len(p7_vis) == 1 and "1.3%" in p7_vis[0]["content"] and "340" in p7_vis[0]["content"]
-
-    multi_part_text = [c for c in chunks if c["content_type"] == "text" and c["relationships"].get("total_parts", 1) > 1]
-    long_text_split_ok = len(multi_part_text) > 0 and all(bool(c.get("section_title")) or c["page_numbers"][0] > 0 for c in multi_part_text)
-
-    checks = {
-        "no_duplicate_chunk_ids": (len(dup_ids) == 0),
-        "all_required_fields_present": (len(schema_errors) == 0),
-        "all_source_elements_accounted_for": (len(unrepresented) == 0),
-        "all_provenance_references_present": (len(missing_provenance) == 0),
-        "partial_and_needs_review_unchanged": (len(status_upgrade_violations) == 0),
-        "deterministic_ids_across_reruns": deterministic_match,
-        "selective_regeneration_no_duplicates": regen_no_dups,
-        "unknown_content_preserved": unknown_preserved_ok,
-        "canonical_dataset_unchanged": canon_unchanged,
-        "text_chunks_within_minilm_256_limit": (summary["max_text_wordpieces_observed"] <= 256),
-        "small_tables_kept_whole": small_tables_whole,
-        "large_tables_split_with_repeated_headers": large_table_headers_ok,
-        "mixed_content_routing_verified": mixed_page_routing_ok,
-        "charts_preserve_axes_and_legend": charts_preserve_axes_legend,
-        "diagrams_preserve_nodes_and_edges": diagrams_preserve_nodes_links,
-        "infographics_preserve_groups": infographics_grouped_ok,
-        "long_text_split_at_boundaries": long_text_split_ok,
-    }
-
-    report = {
-        "validated_at": datetime.now(timezone.utc).isoformat(),
-        "stage": "Stage 10 Validation",
-        "overall_pass": all(checks.values()),
-        "checks": checks,
-        "total_source_elements_examined": examined_total,
-        "total_chunks_generated": len(chunks),
-        "chunk_counts_by_content_type": summary["chunk_counts_by_content_type"],
-        "excluded_elements_count": summary["excluded_elements_count"],
-        "excluded_reasons": summary["excluded_reasons"],
-        "unrepresented_elements_count": len(unrepresented),
-        "missing_provenance_count": len(missing_provenance),
-        "duplicate_chunk_ids_count": len(dup_ids),
-        "status_upgrade_violations_count": len(status_upgrade_violations),
-        "max_text_wordpieces_observed": summary["max_text_wordpieces_observed"],
-        "elapsed_seconds": summary["elapsed_seconds"],
-        "rss_memory_mb": summary["rss_memory_mb"],
-    }
-    atomic_write_json(out_dir / "stage10_validation_report.json", report)
-    return report
-
-
 if __name__ == "__main__":
     import argparse
 
@@ -1173,6 +1754,8 @@ if __name__ == "__main__":
     summary = run_chunking_pipeline(target_pages=args.pages)
     print("Stage 10 Summary:", json.dumps(summary, indent=2))
     if args.validate:
+        from tests.stage_validators import validate_chunking_output
+
         val = validate_chunking_output()
         print("Stage 10 Validation:", json.dumps(val, indent=2))
         raise SystemExit(0 if val["overall_pass"] else 1)

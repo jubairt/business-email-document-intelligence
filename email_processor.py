@@ -117,6 +117,10 @@ DANGEROUS_ATTACHMENT_EXTENSIONS = {
 
 DEFAULT_MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024  # 50 MB per attachment
 
+OUTCOME_COMPLETE_SUCCESS = "COMPLETE_SUCCESS"
+OUTCOME_PARTIAL_SUCCESS = "PARTIAL_SUCCESS"
+OUTCOME_TOTAL_FAILURE = "TOTAL_FAILURE"
+
 
 def identify_attachment_format(original_filename, content_type, payload=None):
     """Identify an attachment's canonical format using extension, MIME type, and signature.
@@ -468,6 +472,7 @@ def process_eml(eml_path, output_dir="data", max_attachment_bytes=DEFAULT_MAX_AT
 
     result = {
         "success": False,
+        "processing_outcome": OUTCOME_TOTAL_FAILURE,
         "eml_path": str(eml_path),
         "eml_sha256": None,
         "metadata": {
@@ -541,6 +546,24 @@ def process_eml(eml_path, output_dir="data", max_attachment_bytes=DEFAULT_MAX_AT
     result["attachments"] = attachments
     result["attachment_hashes"] = attachment_hashes
     result["unsupported_attachments"] = unsupported_attachments
-    result["success"] = len(errors) == 0
+
+    has_issues = bool(errors or unsupported_attachments)
+    has_valid_body = bool(
+        (result["body"].get("plain_text") or "").strip()
+        or (result["body"].get("html") or "").strip()
+    )
+    if not has_issues:
+        result["processing_outcome"] = OUTCOME_COMPLETE_SUCCESS
+        result["success"] = True
+    elif len(attachments) > 0:
+        # Valid attachments were extracted alongside rejected/failed ones
+        result["processing_outcome"] = OUTCOME_PARTIAL_SUCCESS
+        result["success"] = True
+    elif has_valid_body:
+        result["processing_outcome"] = OUTCOME_PARTIAL_SUCCESS
+        result["success"] = False
+    else:
+        result["processing_outcome"] = OUTCOME_TOTAL_FAILURE
+        result["success"] = False
 
     return result

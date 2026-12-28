@@ -22,14 +22,14 @@ import pymupdf
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
-DEFAULT_PDF_PATH = PROJECT_DIR / "data" / "Financial.pdf"
+DEFAULT_PDF_PATH = None
 DEFAULT_MANIFEST_PATH = PROJECT_DIR / "data" / "rendered_pages" / "manifest.json"
 DEFAULT_EXTRACTED_DIR = PROJECT_DIR / "data" / "extracted_pages"
 DEFAULT_VISUAL_DIR = PROJECT_DIR / "data" / "visual_reconstructions"
 DEFAULT_OUTPUT_DIR = (
-    PROJECT_DIR / "data" / "visual_reconstructions" / "stage8a16_generalisation_fixes"
+    PROJECT_DIR / "data" / "visual_reconstructions" / "region_assessment"
 )
-DEFAULT_TEST_PAGES = [7, 15, 20, 48, 50, 98, 99, 108, 143]
+DEFAULT_TEST_PAGES = []
 
 
 def calculate_sha256(file_path):
@@ -82,9 +82,12 @@ def union_bbox(items, page_width=None, page_height=None):
 
 def inspect_pdf_page_geometry(pdf_path, page_num):
     """Read-only PyMuPDF check for native text blocks, images, and vector drawings."""
-    if not Path(pdf_path).exists():
+    if not pdf_path or (isinstance(pdf_path, str) and not pdf_path.strip()):
         return {"pdf_available": False, "text_blocks": [], "image_count": 0, "drawing_count": 0}
-    with pymupdf.open(pdf_path) as doc:
+    pdf_p = Path(pdf_path)
+    if not pdf_p.is_file():
+        return {"pdf_available": False, "text_blocks": [], "image_count": 0, "drawing_count": 0}
+    with pymupdf.open(pdf_p) as doc:
         if page_num < 1 or page_num > len(doc):
             return {"pdf_available": False, "text_blocks": [], "image_count": 0, "drawing_count": 0}
         page = doc[page_num - 1]
@@ -426,7 +429,7 @@ def identify_regions_from_visual_items(page_num, page_data, md_text, page_width,
         and len(remaining) >= 15
         and sum(1 for _, it in remaining if len((it.get("text") or "").strip()) <= 35) / len(remaining) > 0.75
     ):
-        head_y_limit = 200 if is_icon_group_infographic else 530
+        head_y_limit = 200 if is_icon_group_infographic else min(int(page_height * 0.16), 340)
         head_items = [(i, it) for i, it in remaining if it.get("y0", 9999) < head_y_limit and len((it.get("text") or "").strip()) <= 60]
         if head_items:
             add_region("heading", head_items, "RapidOCR_visual_items")
@@ -992,6 +995,122 @@ def assess_page(page_num, manifest_map, extracted_dir, output_dir, pdf_path=DEFA
     out_path = Path(output_dir) / f"page_{page_num:03d}_regions.json"
     atomic_write_json(result, out_path)
     return result
+
+
+def assess_in_memory_page(
+    page_num,
+    page_data,
+    pdf_path,
+    page_width=None,
+    page_height=None,
+    image_path=None,
+    visual_dir=None,
+    min_image_cov=0.10,
+):
+    """Assess regions for any in-memory canonical/Docling page record without Financial.pdf defaults."""
+    md_text = page_data.get("raw_markdown") or ""
+    canon_dims = page_data.get("canonical_dimensions") or {}
+    pw = int(page_width or canon_dims.get("width") or 1700)
+    ph = int(page_height or canon_dims.get("height") or 2200)
+    pdf_info = inspect_pdf_page_geometry(pdf_path, page_num)
+
+    if page_data.get("visual_items"):
+        raw_regions = identify_regions_from_visual_items(
+            page_num, page_data, md_text, pw, ph, visual_dir or Path(".")
+        )
+    else:
+        raw_regions = identify_regions_without_visual_items(
+            page_num, page_data, pdf_info, pw, ph
+        )
+
+    # Detect embedded raster images/charts on born-digital pages when OCR placeholders didn't fire
+    has_visual_or_placeholder = any(
+        r.get("region_type") in VISUAL_REGION_TYPES or r.get("region_type") == "image_placeholder"
+        for r in raw_regions
+    )
+    img_count = int(pdf_info.get("image_count") or 0)
+    if img_count > 0 and not has_visual_or_placeholder and pdf_path and Path(pdf_path).is_file():
+        img_boxes = []
+        try:
+            with pymupdf.open(str(pdf_path)) as doc:
+                if 1 <= page_num <= len(doc):
+                    pg = doc[page_num - 1]
+                    rect = pg.rect
+                    sx = pw / rect.width if rect.width else 1.0
+                    sy = ph / rect.height if rect.height else 1.0
+                    for im_info in pg.get_image_info(xrefs=False) or []:
+                        ib = im_info.get("bbox")
+                        if ib and len(ib) == 4:
+                            x0, y0, x1, y1 = [float(v) for v in ib]
+                            px_box = [round(x0 * sx, 1), round(y0 * sy, 1), round(x1 * sx, 1), round(y1 * sy, 1)]
+                            cov = ((px_box[2] - px_box[0]) * (px_box[3] - px_box[1])) / max(1.0, float(pw * ph))
+                            if cov >= float(min_image_cov) * 0.5:
+                                img_boxes.append((px_box, cov))
+        except Exception:
+            img_boxes = []
+
+        for idx_b, (px_box, cov) in enumerate(img_boxes, 1):
+            raw_regions.append({
+                "region_id": f"P{page_num:03d}_IMG{idx_b:02d}",
+                "page_number": page_num,
+                "region_type": "chart",
+                "bbox": px_box,
+                "coordinate_provenance": {"source": "pymupdf_image_info", "coverage": round(cov, 4)},
+                "associated_item_ids": [],
+                "item_count": 1,
+                "existing_extraction_method": "PyMuPDF_image_bbox",
+                "text_preview": f"Embedded raster visual/chart region ({round(cov * 100, 1)}% page area).",
+                "routing_unit": "PARENT_VISUAL_REGION",
+                "child_elements": [],
+                "metadata": {"image_coverage": round(cov, 4)},
+            })
+
+    # Detect collapsed 1x1 colour/legend matrices with heavy vector drawings (e.g. EU settlement matrix)
+    tables_list = page_data.get("tables_data") or []
+    has_collapsed_matrix = any(
+        len(t.get("headers") or []) <= 1 and len(t.get("rows") or []) <= 1 and (t.get("rows") or [])
+        for t in tables_list
+    )
+    if has_collapsed_matrix and int(pdf_info.get("drawing_count") or 0) >= 100 and not any(
+        r.get("region_type") in VISUAL_REGION_TYPES for r in raw_regions
+    ):
+        raw_regions.append({
+            "region_id": f"P{page_num:03d}_MATRIX01",
+            "page_number": page_num,
+            "region_type": "chart",
+            "bbox": [0.0, 0.0, float(pw), float(ph)],
+            "coordinate_provenance": {"source": "collapsed_matrix_vector_heuristic", "drawing_count": int(pdf_info.get("drawing_count") or 0)},
+            "associated_item_ids": [],
+            "item_count": 1,
+            "existing_extraction_method": "Docling_collapsed_table",
+            "text_preview": "Collapsed 1x1 matrix with vector drawings/legend requiring visual reconstruction.",
+            "routing_unit": "PARENT_VISUAL_REGION",
+            "child_elements": [],
+            "metadata": {"collapsed_matrix": True, "drawing_count": int(pdf_info.get("drawing_count") or 0)},
+        })
+
+    assessed_regions = [assess_region(r, page_data) for r in raw_regions]
+    decision_counts = {}
+    gemini_calls = 0
+    for r in assessed_regions:
+        decision_counts[r["decision"]] = decision_counts.get(r["decision"], 0) + 1
+        if r["decision"] == "GEMINI_REQUIRED":
+            gemini_calls += 1
+
+    return {
+        "page_number": page_num,
+        "source_image_path": str(image_path) if image_path else None,
+        "page_dimensions": {"width": pw, "height": ph},
+        "pdf_geometry_check": {
+            "text_block_count": pdf_info.get("text_block_count", 0),
+            "image_count": img_count,
+            "drawing_count": pdf_info.get("drawing_count", 0),
+        },
+        "total_regions": len(assessed_regions),
+        "gemini_parent_calls_needed": gemini_calls,
+        "decision_counts": decision_counts,
+        "regions": assessed_regions,
+    }
 
 
 def validate_assessments(results, extracted_dir, expected_pages=None):

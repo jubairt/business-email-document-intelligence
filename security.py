@@ -107,9 +107,7 @@ def interpret_scan_result(return_code, stdout, stderr):
         return STATUS_SCAN_FAILED, f"Scan reported an error (return_code={return_code})."
 
     # Check for explicit threat detection confirmation
-    if "threat" in combined and "found no threats" not in combined and (
-        "detected" in combined or "threats found" in combined or "threat" in combined
-    ):
+    if "threat" in combined and "found no threats" not in combined:
         return STATUS_THREAT_DETECTED, f"Windows Defender confirmed a threat (return_code={return_code})."
 
     # Mark CLEAN only when scan finished and Defender explicitly confirmed no threats
@@ -158,7 +156,12 @@ def scan_file(file_path, defender_path=None, timeout_seconds=120):
         "error": None,
     }
 
-    # 1. Check whether the target file exists
+    # 1. Check whether the target file exists and timeout is valid
+    if timeout_seconds is None or float(timeout_seconds) <= 0:
+        result["error"] = f"Invalid scan timeout: {timeout_seconds}"
+        result["reason"] = result["error"]
+        return result
+
     if not target_path.exists() or not target_path.is_file():
         result["error"] = f"Target file does not exist: {target_path}"
         result["reason"] = result["error"]
@@ -235,15 +238,18 @@ def scan_file(file_path, defender_path=None, timeout_seconds=120):
 
 
 if __name__ == "__main__":
+    import sys
+    import tempfile
+
     project_dir = Path(__file__).resolve().parent
-    pdf_path = (project_dir / "data" / "Financial.pdf").resolve()
+    cli_target = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else None
 
     print("=" * 60)
     print("STAGE 3: WINDOWS DEFENDER MALWARE SCAN TEST")
     print("=" * 60)
     print("Current working dir:", Path.cwd())
     print("Project directory:  ", project_dir)
-    print("Target PDF path:    ", pdf_path)
+    print("Target path:      ", cli_target or "(temporary sample file)")
 
     # Test 1: Simulated threat detection (Return code 2 + explicit threat output)
     print("\n[Test 1] Threat Detection (Simulated)")
@@ -272,12 +278,18 @@ if __name__ == "__main__":
         st, rsn = interpret_scan_result(code, out, err)
         print(f" - {label}: {st} ({rsn})")
 
-    # Test 4: Actual Defender detection + scan of data/Financial.pdf
+    # Test 4: Actual Defender detection + scan of CLI target or temporary sample file
     exe, ver = find_windows_defender()
-    print("\n[Test 4] Defender Detection & Actual Scan of data/Financial.pdf")
+    print("\n[Test 4] Defender Detection & Actual File Scan")
     print("Executable:", exe)
     print("Version:   ", ver)
-    scan_res = scan_file(pdf_path)
+    if cli_target is not None:
+        scan_res = scan_file(cli_target)
+    else:
+        with tempfile.TemporaryDirectory() as _td:
+            _tmp = Path(_td) / "defender_smoke.txt"
+            _tmp.write_text("Clean Defender CLI smoke test.", encoding="utf-8")
+            scan_res = scan_file(_tmp)
     print("Status:         ", scan_res["status"])
     print("Safe to process:", scan_res["safe_to_process"])
     print("Return code:    ", scan_res["return_code"])
