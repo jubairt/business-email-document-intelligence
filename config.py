@@ -101,7 +101,7 @@ def sanitize_connection_error(message, database_url=""):
             parsed = urlparse(database_url)
             if parsed.password:
                 text = text.replace(parsed.password, "[REDACTED]")
-        except Exception:
+        except ValueError:
             pass
     text = re.sub(r"://([^:@/]+):([^@/]+)@", r"://\1:[REDACTED]@", text)
     return text

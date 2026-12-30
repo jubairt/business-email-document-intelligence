@@ -1,33 +1,33 @@
-# Verified Python runtime dependencies for Document Intelligence System
+# Verified Python 3.10 runtime dependencies for Business Email & Document Intelligence System
 # Web UI & FastAPI backend
-streamlit
+streamlit==1.18.1
 fastapi==0.115.12
 starlette==0.46.2
-uvicorn
-pydantic
+uvicorn==0.52.4
+pydantic==2.13.4
 
 # Configuration & database
-python-dotenv
-psycopg2-binary
+python-dotenv==1.0.0
+psycopg2-binary==2.9.11
 
 # PDF & multi-format document extraction, OCR & visual processing
-pymupdf
-docling
-rapidocr
-onnxruntime
-opencv-python
-numpy
-pillow
-python-docx
-openpyxl
-filetype
+pymupdf==1.28.2
+docling==2.158.0
+rapidocr==3.10.1
+onnxruntime==1.23.2
+opencv-python==4.12.0.88
+numpy==2.2.6
+pillow==11.3.0
+python-docx==1.2.0
+openpyxl==3.1.5
+filetype==1.2.0
 
 # Embeddings, vector search & system metrics
 sentence-transformers==5.4.1
-transformers
-tokenizers
+transformers==5.8.0
+tokenizers==0.22.2
 faiss-cpu==1.16.1
-psutil
+psutil==5.9.8
 
 # Gemini LLM & Vision
-google-genai
+google-genai==1.75.0

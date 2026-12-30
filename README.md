@@ -1,241 +1,216 @@
 # Business Email & Document Intelligence System
 
-An end-to-end Python Retrieval-Augmented Generation (RAG) application that ingests `.eml` business emails and multi-format attachments (**PDF, DOCX, XLSX, CSV, TXT, MD**), validates file signatures and scans attachments fail-closed with Windows Defender, extracts structured text/tables/visuals, stores chunks in PostgreSQL 16, indexes embeddings in FAISS CPU, and delivers cited, deterministically verified answers in Streamlit and FastAPI.
+## 1. Overview
 
-> **Architecture & Roadmap Docs:** See [architecture/ARCHITECTURE_DECISIONS.md](architecture/ARCHITECTURE_DECISIONS.md), [architecture/architecture_qa.md](architecture/architecture_qa.md), and [PHASE2_IMPLEMENTATION_ROADMAP.md](PHASE2_IMPLEMENTATION_ROADMAP.md).
+The **Business Email & Document Intelligence System** is a Windows-first, CPU-friendly Python Retrieval-Augmented Generation (RAG) application that processes `.eml` business emails and multi-format attachments (**PDF, DOCX, XLSX, CSV, TXT, MD**). It validates file signatures, scans every attachment fail-closed with Windows Defender, extracts structured text/tables/visuals, stores chunks in PostgreSQL, indexes embeddings in FAISS, and returns grounded, cited answers with deterministic `Decimal` arithmetic verification via Streamlit and FastAPI.
 
----
+## 2. Problem Statement
 
-## 1. Project Overview
+Real-world business reviews and operations struggle with:
 
-This system turns incoming business emails (`.eml`) and complex PDF reports into an auditable question-answering knowledge base. Users upload an `.eml` email via a Streamlit interface (`app.py`) or query indexed documents via Streamlit or a FastAPI REST service (`main.py`), receiving structured answers grounded strictly in retrieved evidence with page- and email-level citations.
-
-## 2. Problem It Solves
-
-Real-world business workflows split critical instructions across multi-message email threads (where newer messages override earlier requests) and long, complex PDF attachments containing:
-- Multi-column narrative text, footnotes, and multi-page financial statements
-- Vector-outlined or scanned pages with no native PDF text layer
-- Sideways rotated tables/charts whose PDF rotation metadata still reads `0`
-- KPI infographics, bubble diagrams, flowcharts, and charts that flatten poorly in plain OCR
-
-Standard "text-split + vector-only RAG" systems drop table headers, miss exact identifiers/acronyms, mix distinct accounting scopes (such as Core Department vs. Departmental Group), misread rotated tables, or hallucinate calculations and missing facts.
+- **Processing email attachments:** Critical instructions are split across multi-message threads where later replies amend or supersede earlier requests.
+- **Extracting complex document information:** Reports combine multi-column prose, footnotes, multi-page tables, rotated charts, colour-coded matrices, infographics, and scanned pages with no native text layer.
+- **Searching large reports:** Vector-only search misses exact identifiers, codes, and table headers, while keyword-only search misses paraphrased concepts.
+- **Finding accurate numerical information:** Naive LLM pipelines hallucinate totals, mix units (thousands vs. millions vs. billions), or confuse accounting signs.
+- **Verifying AI-generated answers:** Ungrounded summaries provide no way to tell whether a claim is directly supported, conflicted, or missing.
+- **Tracking answers back to original sources:** Audit and finance workflows require exact file, page, section, and chunk-level citations.
 
 ## 3. Key Features
 
-- **Fail-Closed Multi-Format Intake & Validation (`email_processor.py`):** Parses MIME `.eml` headers, plain/HTML bodies (without duplicating named inline attachments), and attachments in **7 formats (`EML`, `PDF`, `DOCX`, `XLSX`, `CSV`, `TXT`, `MD`)** with `filetype` magic-byte signature verification, OOXML VBA macro blocking, `50 MB` per-attachment size cap, SHA-256 deduplication, and explicit `unsupported_attachments` reporting.
-- **Mandatory Malware Scanning (`security.py`):** Scans every extracted attachment using Windows Defender CLI (`MpCmdRun.exe -ScanType 3 -DisableRemediation`) before any document parser opens it (`CLEAN`-only gate).
-- **Multi-Format & Hybrid PDF Extraction (`document_processor.py`, `main.py`):**
-  - **PDF:** Combines PyMuPDF (validation, 200 DPI PNG rendering, page profiling, native text/tables) with Docling + RapidOCR (ONNX Runtime CPU) for scanned pages (`< 30` native chars), plus offline 4-way orientation verification (`orientation_pilot.py`), region quality gating (`region_assessor.py`), and Gemini 2.5 Flash visual reconstruction (`gemini_vision.py`) used on `Financial.pdf`.
-  - **DOCX, XLSX, CSV, TXT, MD:** Converts every format into a shared `canonical_page_v1` structure preserving Word reading order/tables, Excel multi-sheet names (`unit_type="sheet"`), CSV encodings/delimiters, and Markdown code fences/pipe tables.
-- **Content-Aware Chunking (`stage10_v1`):** Routes elements into `text` (`<= 180` WordPieces via structure-aware recursive splitting), `table` (repeating titles, worksheet names, units, headers, and footnotes on 8-row groups), `visual` (charts, diagrams, infographics), and `unknown` chunks with deterministic `chk_...` IDs.
-- **Dual-Store Architecture (PostgreSQL + FAISS):** Uses PostgreSQL 16 as the permanent source of truth (including GIN full-text search) and FAISS `IndexIDMap2(IndexFlatIP)` over CPU `all-MiniLM-L6-v2` embeddings with `<= 240`-WordPiece overlapping windows and incremental add/modify/delete sync.
-- **Metadata-Aware Hybrid Retrieval:** Combines Gemini query expansion (max 3 variants), FAISS semantic search (`10` original + `5` expanded candidates), PostgreSQL FTS (`10` original + `5` expanded candidates with anchor + up to 25 phrase bigrams), Reciprocal Rank Fusion (`k=60`), regex metadata filtering/last-page lookup, and parent-child context expansion.
-- **Deterministic Answer & Citation Validation:** Delegates arithmetic to Python `decimal.Decimal`, verifies numbers and label-value bindings against cited chunks, checks cross-source conflicts and table-alignment ambiguities, and assigns one of five confidence statuses: `SUPPORTED`, `PARTIALLY_SUPPORTED`, `CONFLICTED`, `NOT_SUPPORTED`, or `INSUFFICIENT_EVIDENCE`.
+- **EML email processing (`email_processor.py`):** Parses MIME headers, plain/HTML bodies, quoted thread chronology, and SHA-256 metadata.
+- **MIME attachment extraction (`email_processor.py`):** Supports **EML, PDF, DOCX, XLSX, CSV, TXT, and MD** with `filetype` magic-byte checks, OOXML VBA macro blocking, `50 MB` per-attachment cap, and explicit `unsupported_attachments` reporting.
+- **Windows Defender malware scanning (`security.py`):** Fail-closed scanning of every extracted attachment using `MpCmdRun.exe -ScanType 3 -DisableRemediation` (`shell=False`) before any parser opens it.
+- **Multi-format document processing (`document_processor.py`, `main.py`):** Converts PDF, DOCX, XLSX, CSV, TXT, and MD into a shared `canonical_page_v1` structure preserving headings, tables, worksheet names, encodings, and Markdown blocks.
+- **PDF text, table, image, chart, and diagram extraction (`document_processor.py`, `matrix_geometry.py`, `diagram_extractor.py`, `region_assessor.py`, `orientation_pilot.py`):** Combines PyMuPDF native extraction with Docling + RapidOCR (ONNX Runtime CPU), 4-way orientation detection, OpenCV matrix/bar geometry recovery, and deterministic diagram/hierarchy extraction.
+- **OCR and visual recovery (`document_processor.py`, `gemini_vision.py`, `structured_formatter.py`):** Routes low-text/scanned pages through OCR and optional Gemini Vision reconstruction (`ENABLE_RUNTIME_VISION=true`, disabled by default), formatted into human-readable structured blocks prior to chunking.
+- **Structure-aware semantic chunking (`chunker.py`):** Produces deterministic `chk_...` IDs for `text`, `table` (repeating titles, units, headers, footnotes across row groups), `visual`, and `unknown` chunks with cross-page continuation metadata.
+- **Information conservation checks (`conservation_checker.py`, `main.py`):** Domain-agnostic numeric-token, character-length, and table-structure conservation validation wired into PDF and non-PDF ingestion.
+- **PostgreSQL storage (`database.py`):** Atomic transactional storage with JSONB metadata, `INTEGER[]` page references, `table_row_search` indexing, and GIN full-text search.
+- **FAISS vector indexing (`search.py`):** `IndexIDMap2(IndexFlatIP)` over 384-D `all-MiniLM-L6-v2` embeddings with cross-process write locking and persistent pending-sync recovery (`faiss_sync_pending.json`).
+- **Hybrid retrieval & Reciprocal Rank Fusion (`search.py`):** Combines Gemini query expansion (with deterministic single-query fallback), FAISS cosine search, PostgreSQL FTS, RRF fusion (`k=60`), metadata/date/scope filtering, and parent-child/table-header context expansion.
+- **Gemini-powered grounded question answering (`answer.py`):** Uses `gemini-3.5-flash-lite` with deterministic 4-key credential fallback (`KEY_1` → `KEY_2` → `KEY_3` → `KEY_4`), prompt-injection isolation (`<<<EVIDENCE_CONTENT>>>`), and strict JSON schema output.
+- **Deterministic Decimal calculations (`answer.py`):** Delegates `sum`, `difference`, and `percentage_change` to Python `decimal.Decimal` and validates claims, signs, units, and label-value bindings against cited evidence.
+- **Source citations and traceability (`answer.py`, `database.py`):** Returns grouped citations linking every answer claim back to filename, physical PDF page position, printed page number, section title, and chunk ID, with one of five confidence statuses: `SUPPORTED`, `PARTIALLY_SUPPORTED`, `CONFLICTED`, `NOT_SUPPORTED`, or `INSUFFICIENT_EVIDENCE`.
+- **Streamlit validation dashboard (`app.py`, `pages/1_Page_Level_Validation.py`, `validation_dashboard_helpers.py`):** Provides `.eml` upload, per-stage status tracking, grounded Q&A, and a read-only page-level extraction/storage validation explorer.
 
-## 4. Architecture and Workflow
+## 4. Architecture
 
 ```mermaid
 flowchart TD
-    EML["1. Upload .eml in Streamlit (app.py)"] --> PARSE["2. Parse headers, body & 6 attachment formats (email_processor.py)"]
-    PARSE --> SCAN["3. Malware scan attachments (security.py -> MpCmdRun.exe)"]
-    SCAN -- "CLEAN" --> EXT["4. Format-aware extraction into canonical units (main.py + document_processor.py)"]
-    EXT --> CHK["5. Content-aware chunking (chunker.py)"]
-    PARSE --> ECHK["5b. Email body & header chunks (main.py)"]
-    CHK & ECHK --> PG["6. Transactional store + GIN FTS (database.py -> PostgreSQL 16)"]
-    PG --> FAISS["7. Windowed MiniLM embeddings -> FAISS sync (search.py)"]
+    EML["1. Upload .eml (app.py)"] --> PARSE["2. MIME Parse & Validation (email_processor.py)"]
+    PARSE --> SCAN["3. Fail-Closed Malware Scan (security.py -> MpCmdRun.exe)"]
+    SCAN -- "CLEAN" --> EXT["4. Format-Aware Extraction & OCR (document_processor.py)"]
+    EXT --> VIS["4b. Optional Vision / Geometry (gemini_vision.py, matrix_geometry.py, diagram_extractor.py)"]
+    VIS --> CONS["5. Conservation Check (conservation_checker.py)"]
+    CONS --> CHK["6. Structure-Aware Chunking (chunker.py)"]
+    PARSE --> ECHK["6b. Email Thread Chunks (main.py)"]
+    CHK & ECHK --> PG["7. Transactional Store + GIN FTS (database.py -> PostgreSQL)"]
+    PG --> FAISS["8. Locked Incremental Sync (search.py -> FAISS IndexIDMap2)"]
 
-    Q["8. User Question (Streamlit top_k=5 or FastAPI POST /ask)"] --> HYB["9. Metadata intent + Gemini query expansion + RRF Hybrid Search (search.py)"]
+    Q["9. User Question (Streamlit or FastAPI /ask)"] --> HYB["10. Hybrid Search + RRF + Context Expansion (search.py)"]
     PG & FAISS --> HYB
-    HYB --> CTX["10. Parent-child, table-header & email-thread context expansion (search.py)"]
-    CTX --> GEM["11. Grounded Gemini 2.5 Flash JSON synthesis (answer.py)"]
-    GEM --> VAL["12. Decimal math, claim/binding & conflict verification (answer.py)"]
-    VAL --> OUT["13. Answer + Warnings + Grouped Citations + Optional Debug View (app.py)"]
+    HYB --> GEM["11. Grounded QA (answer.py -> gemini-3.5-flash-lite, KEY_1..KEY_4)"]
+    GEM --> VAL["12. Decimal Math, Claim & Citation Validation (answer.py)"]
+    VAL --> OUT["13. Answer + Status + Citations + Warnings (app.py / API)"]
 ```
-
-> **Note:** On the 254-page reference report (`Financial.pdf`), an offline Stage 8 pipeline (`orientation_pilot.py`, `region_assessor.py`, `gemini_vision.py`, and Stage 9 consolidation in `document_processor.py`) was used prior to chunking. Live `.eml` uploads in `main.py` automatically run PyMuPDF (native digital pages) or `Docling + RapidOCR` (scanned `< 30`-char pages).
 
 ## 5. Technology Stack
 
-| Layer | Technology |
+| Layer | Technology (Verified Versions) |
 |---|---|
-| **Language & Runtime** | Python 3.10 (CPU-only, system Python) |
-| **Email & Security** | Python `email` (`policy.default`), `hashlib` (SHA-256), Windows Defender CLI (`MpCmdRun.exe`) |
-| **PDF, Office, Layout, OCR & CV** | `pymupdf`, `docling`, `rapidocr`, `onnxruntime`, `opencv-python`, `numpy`, `pillow`, `python-docx`, `openpyxl`, `filetype` |
-| **Database & Keyword Search** | PostgreSQL 16 (`psycopg2-binary`), JSONB, `INTEGER[]`, GIN full-text search (`to_tsvector`) |
-| **Embeddings & Vector Search** | `sentence-transformers==5.4.1` (`all-MiniLM-L6-v2`, 384-D), `transformers`, `tokenizers`, `faiss-cpu==1.16.1` |
-| **LLM & Visual Understanding** | `google-genai` (`gemini-2.5-flash`) |
-| **Backend API & Web UI** | `streamlit`, `fastapi==0.115.12`, `starlette==0.46.2`, `uvicorn`, `pydantic` |
-| **Config & Telemetry** | `python-dotenv`, `psutil` |
+| **Language & Runtime** | Python 3.10.0 (CPU-only) |
+| **Email & Security** | Python `email`, `hashlib` (SHA-256), `filetype==1.2.0`, Windows Defender CLI (`MpCmdRun.exe`) |
+| **Extraction, OCR & CV** | `pymupdf==1.28.2`, `docling==2.158.0`, `rapidocr==3.10.1`, `onnxruntime==1.23.2`, `opencv-python==4.12.0.88`, `numpy==2.2.6`, `pillow==11.3.0`, `python-docx==1.2.0`, `openpyxl==3.1.5` |
+| **Database** | PostgreSQL (`psycopg2-binary==2.9.11`), JSONB, GIN full-text search |
+| **Embeddings & Vector Store** | `sentence-transformers==5.4.1` (`all-MiniLM-L6-v2`, 384-D), `transformers==5.8.0`, `tokenizers==0.22.2`, `faiss-cpu==1.16.1` |
+| **LLM & Vision** | `google-genai==1.75.0` (`gemini-3.5-flash-lite`) |
+| **UI & API** | `streamlit==1.18.1`, `fastapi==0.115.12`, `starlette==0.46.2`, `uvicorn==0.52.4`, `pydantic==2.13.4` |
+| **Config & Telemetry** | `python-dotenv==1.0.0`, `psutil==5.9.8` |
 
 ## 6. Project Structure
 
 ```text
 document-intelligence-system/
-├── app.py                   # Streamlit UI (email upload, stage tracking, Q&A with fixed top_k=5, optional debug panel)
+├── app.py                          # Streamlit UI (email intake, status tracking, Q&A)
 ├── pages/
-│   └── 1_Page_Level_Validation.py  # Streamlit Page-Level Extraction & Storage Validation Explorer
-├── validation_dashboard_helpers.py # Read-only PostgreSQL/FAISS/artifact integrity helpers for validation UI
-├── main.py                  # End-to-end orchestrator (process_email_file, ask_question) & FastAPI app (/health, /ask)
-├── config.py                # Safe .env loading, path resolution & credential redaction
-├── email_processor.py       # .eml MIME parser, body extractor & multi-format signature/macro/size validator
-├── security.py              # Fail-closed Windows Defender (MpCmdRun.exe) scanner integration
-├── document_processor.py    # PDF render/profile/Docling+RapidOCR/Stage 9 + DOCX/XLSX/CSV/TXT/MD extractors
-├── orientation_pilot.py     # 4-way (0/90/180/270 deg) OpenCV + RapidOCR polarity orientation detection
-├── region_assessor.py       # Layout region grouping & 7-dimension quality gate (ACCEPT/GEMINI_REQUIRED/HUMAN_REVIEW)
-├── gemini_vision.py         # Multi-key Gemini Vision extractor with 503 retry & stop-on-429 policy
-├── matrix_geometry.py       # OpenCV geometric bar, gridline & legend swatch verification for colour-coded matrices
-├── diagram_extractor.py     # Deterministic diagram, hierarchy, connector, icon & timeline geometry extraction
-├── chunker.py               # Stage 10 structure-aware chunking (Text, Table, Visual, Unknown)
-├── database.py              # PostgreSQL schema init, atomic upserts, GIN FTS & batch context queries
-├── search.py                # MiniLM embeddings, FAISS IndexIDMap2 sync, metadata intent, query expansion, RRF & context expansion
-├── answer.py                # Evidence bundling, Gemini grounded QA, Decimal math, claim/conflict validator & citation formatting
-├── tests/                   # Structured unittest suite (unit/, integration/, regression/)
-├── verify_stage2.py         # Stage 2 EML extraction & SHA-256 verification script
-├── requirements.txt         # Verified Python runtime dependencies
-├── .env.example             # Sample environment configuration (no real secrets)
-└── .gitignore               # Excludes .env, data/, caches, virtualenvs & logs
+│   └── 1_Page_Level_Validation.py  # Read-only Page-Level Validation Explorer
+├── validation_dashboard_helpers.py # Validation dashboard PG/FAISS/artifact helpers
+├── main.py                         # Orchestrator (process_email_file, ask_question) & FastAPI app
+├── config.py                       # .env loading, path resolution & credential redaction
+├── email_processor.py              # MIME .eml parser & attachment security validator
+├── security.py                     # Fail-closed Windows Defender (MpCmdRun.exe) scanner
+├── document_processor.py           # PDF/DOCX/XLSX/CSV/TXT/MD extractors & OCR pipeline
+├── orientation_pilot.py            # 4-way (0/90/180/270 deg) orientation detection
+├── region_assessor.py              # Layout region grouping & quality gating
+├── matrix_geometry.py              # OpenCV colour-coded matrix & timeline bar reconstruction
+├── diagram_extractor.py            # Deterministic diagram, connector & hierarchy extraction
+├── gemini_vision.py                # 4-key Gemini Vision extractor (`gemini-3.5-flash-lite`)
+├── structured_formatter.py         # Readable structured formatting prior to chunking
+├── conservation_checker.py         # Domain-agnostic source-to-extraction conservation checks
+├── chunker.py                      # Structure-aware chunking with deterministic IDs
+├── database.py                     # PostgreSQL schema, atomic upserts & FTS queries
+├── search.py                       # Embeddings, locked FAISS sync, RRF hybrid retrieval
+├── answer.py                       # Grounded QA, 4-key fallback, Decimal math & validation
+├── .streamlit/config.toml          # Streamlit upload size configuration
+├── tests/                          # unittest/pytest suite (unit/, integration/, regression/)
+├── docs/                           # Architecture & phase verification reports
+├── requirements.txt                # Pinned Python 3.10 runtime dependencies
+├── .env.example                    # Placeholder environment template (no real secrets)
+└── .gitignore                      # Excludes .env, data/, caches, dumps, logs & private docs
 ```
 
-## 7. System Requirements
+## 7. Installation (Windows 11)
 
-- **OS:** Windows 10 / Windows 11 (required for `MpCmdRun.exe` Windows Defender integration in `security.py`)
-- **Python:** Python 3.10
-- **Database:** PostgreSQL 16 (running locally or accessible over TCP)
-- **Hardware Tested:** Intel i5 CPU, 8 GB RAM, SSD (no GPU or Docker required)
-- **API Access:** Google Gemini API key (`gemini-2.5-flash`)
-
-## 8. Installation Instructions
-
-1. Clone the repository and navigate to the project directory:
+1. **Install Python 3.10** and verify it is on `PATH`:
    ```powershell
-   git clone <your-repo-url>
-   cd document-intelligence-system
+   python --version
    ```
-2. Install the verified dependencies using Python 3.10:
+2. **Clone the repository:**
+   ```powershell
+   git clone https://github.com/jubairt/business-email-document-intelligence.git
+   cd business-email-document-intelligence
+   ```
+3. **Create and activate a virtual environment:**
+   ```powershell
+   python -m venv .venv
+   .\.venv\Scripts\Activate.ps1
+   ```
+4. **Install pinned dependencies:**
    ```powershell
    python -m pip install -r requirements.txt
    ```
-3. *(Optional)* Create your local environment file from the template:
+5. **Prepare PostgreSQL:**
+   Ensure PostgreSQL is installed and running (default `localhost:5432`). Create a database or let `database.py` create `document_intelligence` automatically if your user has `CREATEDB` permissions.
+6. **Configure environment variables:**
    ```powershell
    Copy-Item .env.example .env
    ```
-
-## 9. PostgreSQL Configuration
-
-1. Ensure PostgreSQL 16 is installed and running on `localhost:5432`.
-2. Set `DATABASE_URL` in `.env` with your real username, password, host, port, and database name (default database name expected in `.env.example` is `document_intelligence`):
-   ```ini
-   DATABASE_URL=postgresql://postgres:YOUR_PASSWORD@localhost:5432/document_intelligence
-   ```
-   > **Note:** `database.ensure_database_exists()` will automatically create the target database if it does not yet exist (provided the configured user has `CREATEDB` rights), and `database.initialize_schema()` creates the `documents` and `chunks` tables plus all 8 B-tree/GIN indexes.
-3. Initialize the schema manually (optional, also runs automatically during ingestion):
+   Edit `.env` locally with your real `DATABASE_URL` and Gemini API keys (`GEMINI_API_KEY_1` through `GEMINI_API_KEY_4`). Never commit `.env`.
+   - `GEMINI_API_KEY_1` is the primary credential; `KEY_2`–`KEY_4` are optional fallback slots tried automatically on quota (`429`), availability (`404`/`503`), or auth errors.
+   - All optional directory and vision thresholds are documented in [.env.example](.env.example).
+7. **Verify Windows Defender:**
+   `security.py` auto-detects `MpCmdRun.exe` under `C:\ProgramData\Microsoft\Windows Defender\Platform\`. Set `DEFENDER_PATH` in `.env` only if you need to override the auto-detected path.
+8. **Initialize the database schema (optional; also runs on first ingestion):**
    ```powershell
    python database.py --init-only
    ```
 
-## 10. Environment Variables
+## 8. Running the Application
 
-Variables read by `config.py` and `gemini_vision.py`:
-
-| Variable | Required | Default / Behaviour | Description |
-|---|---|---|---|
-| `DATABASE_URL` | **Yes** | *(none)* | PostgreSQL connection URI (passwords redacted automatically in errors) |
-| `GEMINI_API_KEY_1` | **Yes*** | Falls back to `GEMINI_API_KEY` | Primary Gemini API credential (`KEY_1`) |
-| `GEMINI_API_KEY_2` | No | *(unset)* | Optional secondary Gemini key (`KEY_2`, explicit use only) |
-| `GEMINI_API_KEY_3` | No | *(unset)* | Optional tertiary Gemini key (`KEY_3`, explicit use only) |
-| `GEMINI_API_KEY` | No* | *(unset)* | Fallback key for `KEY_1` if `GEMINI_API_KEY_1` is not set |
-| `DATA_DIR` | No | `./data` | Base directory for uploads, extracted pages, chunks & vector index |
-| `REFERENCE_DOCS_DIR` | No | `../reference_docs` | Reference fixtures folder used by `verify_stage2.py` |
-| `VECTOR_INDEX_DIR` | No | `<DATA_DIR>/vector_index` | Directory storing `chunks.faiss`, `faiss_mapping.json` & `index_manifest.json` |
-| `EMBEDDING_MODEL` | No | `sentence-transformers/all-MiniLM-L6-v2` | Local HuggingFace SentenceTransformer model name |
-| `EMBEDDING_DIMENSION` | No | `384` | Vector dimensionality matching the embedding model |
-| `DEFENDER_PATH` | No | Auto-detected | Optional override path to Windows Defender `MpCmdRun.exe` |
-
-*\*Either `GEMINI_API_KEY_1` or `GEMINI_API_KEY` must be configured in `.env` for Gemini query expansion and Q&A.*
-
-## 11. Windows Defender Requirement
-
-`security.py` requires **Windows Defender CLI (`MpCmdRun.exe`)** to scan incoming email attachments before extraction:
-- By default, `find_windows_defender()` scans `C:\ProgramData\Microsoft\Windows Defender\Platform\<highest-version>\MpCmdRun.exe` (falling back to `CurrentVersion` or `C:\Program Files\Windows Defender\MpCmdRun.exe`).
-- Every file is scanned with `-Scan -ScanType 3 -File <path> -DisableRemediation` (`shell=False`) so threats are never silently deleted without audit logging.
-- Scanning is **fail-closed**: if Defender is missing, times out (`120s`), returns an error, or fails to output `"Scan finished."` + `"found no threats."`, the attachment is blocked (`safe_to_process=False`).
-
-## 12. How to Run the Application
-
-### Launch the Streamlit Web UI (Recommended)
+### Streamlit Web UI
 ```powershell
 python -m streamlit run app.py --server.port 8501 --server.headless true
 ```
-Open **http://localhost:8501** in your browser to:
-1. Upload a `.eml` file and click **Process Email** (runs scan -> extract -> chunk -> PostgreSQL -> FAISS sync).
-2. View per-stage processing statuses and attachment metadata.
-3. Ask questions (fixed `top_k=5`) and inspect confidence status banners, limitations/warnings, grouped sources, and optional developer debug evidence.
+Open `http://localhost:8501` in your browser.
 
-### Launch the FastAPI Backend Server (Optional)
+### FastAPI REST Server (Optional)
 ```powershell
 python -m uvicorn main:app --host 127.0.0.1 --port 8000
 ```
+Endpoints:
+- `GET /health` — PostgreSQL readiness and FAISS index summary (no secrets exposed).
+- `POST /ask` — JSON body `{"question": "...", "top_k": 5}` (`top_k` allowed `1..20`).
 
-### Run Question Answering via CLI
+### CLI Question Answering
 ```powershell
-python answer.py --question "What is the reporting scope in the latest email?" --top-k 5 --key KEY_1
+python answer.py --question "Summarize the latest instruction in the email thread." --top-k 5 --key KEY_1
 ```
 
-## 13. API Usage
+## 9. Usage
 
-When running `uvicorn main:app --host 127.0.0.1 --port 8000`, two endpoints are available:
+1. Upload a `.eml` file in the Streamlit UI and click **Process Email**.
+2. Review per-stage statuses (MIME parsing, Defender scan, extraction, conservation check, chunking, PostgreSQL commit, FAISS sync).
+3. Ask questions in natural language from the Q&A panel (or `POST /ask`).
+4. Inspect the confidence status banner (`SUPPORTED`, `PARTIALLY_SUPPORTED`, `CONFLICTED`, `NOT_SUPPORTED`, `INSUFFICIENT_EVIDENCE`), verified Decimal calculations, grouped source citations, and any extraction warnings.
+5. Open the **Page-Level Validation** page in the Streamlit sidebar to inspect extracted content, tables, and storage consistency read-only.
 
-- **`GET /health`** — Checks PostgreSQL config readiness and cached FAISS index counters (without exposing secrets):
-  ```powershell
-  curl http://127.0.0.1:8000/health
-  ```
-- **`POST /ask`** — Runs metadata-aware hybrid retrieval, parent-child context expansion, and grounded Gemini QA (`top_k` allowed `1..20`, default `5`):
-  ```powershell
-  Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/ask" `
-    -ContentType "application/json" `
-    -Body '{"question": "What was Group total assets at 31 March 2025?", "top_k": 5}'
-  ```
-  Returns JSON with `answer`, `citations`, `grouped_citations`, `confidence_status`, `limitations`, `retrieved_chunks`, and `generation_metadata`.
+## 10. Testing and Validation
 
-## 14. Testing
+Verified commands and results from the **tested assessment environment** (not a guarantee of universal accuracy across arbitrary unseen documents):
 
-Run the unit and unseen-document generalisation suite (`unittest`):
 ```powershell
-python -m unittest discover -s tests/unit -p "test_*.py" -v
+# Unit & unseen-document tests
+python -m unittest discover -s tests/unit -p "test_*.py"
+
+# Phase 6B–6J + targeted Q5/Q7/citation tests
+python -m unittest tests.unit.test_phase6b_targeted_fixes tests.unit.test_phase6c_final_fixes tests.unit.test_phase6d_q7_consistency tests.unit.test_phase6e_context_budget tests.unit.test_phase6f_status_scoping tests.unit.test_phase6g_label_value_consistency tests.unit.test_phase6h_calculation_consistency tests.unit.test_phase6i_q3_q7_fixes tests.unit.test_phase6j_q1_q6_acceptance tests.unit.test_issue3_threshold_citation_priority tests.unit.test_final_q5_q7_remediation
+
+# Regression suite
+python -m unittest discover -s tests/regression -p "test_*.py"
 ```
 
-Run the reference-document & phase regression suite (`unittest`):
-```powershell
-python -m unittest discover -s tests/regression -p "test_*.py" -v
-```
+| Verification Suite | Result |
+|---|---|
+| Unit tests (`tests/unit`) | **208/208 passed** |
+| Phase 6B–6J + targeted Q5/Q7/citation tests | **80/80 passed** |
+| Regression suite (`tests/regression`) | **26/26 passed** |
+| Live assessment (Q1–Q9, `gemini-3.5-flash-lite`) | **9/9 `SUPPORTED`** |
+| Adversarial tests | **3/3 passed** |
 
-Run the DB-free `pytest`-style integration tests (`test_table_row_disambiguation.py` and `test_table_row_hybrid_retrieval.py` use `pytest` functions rather than `unittest.TestCase`):
-```powershell
-pytest tests/integration/test_table_row_disambiguation.py tests/integration/test_table_row_hybrid_retrieval.py -v
-```
+## 11. Security
 
-Verify individual modules safely:
-```powershell
-# Stage 2: EML parsing, attachment extraction & SHA-256 check (requires reference_docs fixtures)
-python verify_stage2.py
+- **API key protection:** Credentials are loaded strictly from `.env` or environment variables; error messages and database URLs are redacted by `config.sanitize_connection_error()`.
+- **`.env` exclusion:** `.gitignore` excludes `.env`, `.env.*` (except `.env.example`), `data/`, `uploads/`, `quarantine/`, `backups/`, `*.faiss`, `*.sql`, `*.dump`, `*.log`, and private document formats.
+- **Malware scanning & quarantine:** Every extracted attachment is scanned fail-closed by Windows Defender (`MpCmdRun.exe`, `shell=False`). Non-`CLEAN` files are blocked and never opened by document parsers.
+- **Evidence-grounded answers:** Retrieved content is wrapped in `<<<EVIDENCE_CONTENT>>>` tags and treated strictly as untrusted data; claims and calculations must match cited evidence.
+- **Local deployment limitations:** The FastAPI and Streamlit servers do not ship with built-in user authentication, TLS termination, or rate limiting. Do not expose them directly to the public internet without adding authentication, HTTPS, and network controls.
 
-# Stage 3: Windows Defender CLI & simulated scan classification tests
-python security.py
+## 12. Limitations
 
-# Stage 8A.6: Simulated Gemini 503 retry & 429 quota-stop tests (uses mock client)
-python -c "from tests.stage_validators import run_simulated_error_tests; assert run_simulated_error_tests()"
-```
-Pipeline validation commands (note: `--validate` commands below verify and update PostgreSQL, `data/chunks/`, or `data/vector_index/` from local artifacts):
-```powershell
-python chunker.py --validate
-python database.py --validate
-python search.py --validate
-```
+- **Windows Defender dependency:** `security.py` requires Windows with `MpCmdRun.exe` (intentional project requirement).
+- **Gemini API quota and availability:** Free-tier keys are subject to daily request limits (`429 RESOURCE_EXHAUSTED`) and transient `503` errors. Note that `search.expand_query()` currently falls back to single-query retrieval on error rather than rotating keys.
+- **Resource-intensive visual extraction:** OCR, Docling layout parsing, and matrix/diagram geometry on large scanned or complex PDFs are CPU-heavy on modest hardware.
+- **Unseen-domain validation:** Although unit tests cover multiple synthetic domains, broader evaluation across additional real-world industries, languages, and layouts is recommended.
+- **Deployment hardening:** Authentication, RBAC, TLS, structured audit log shipping, and container/service hardening are out of scope for this local deployment.
 
-## 15. Known Limitations & Planned Phase 2 Improvements
+## 13. Future Improvements
 
-- **Live Uploaded PDFs vs Batch Pipeline:** Live `.eml` PDF uploads in `main.py` run PyMuPDF (native digital pages) or Docling + RapidOCR (scanned `< 30`-char pages) and support optional runtime Vision (`ENABLE_RUNTIME_VISION=true`, `MAX_VISION_CALLS_PER_DOC=5`, disabled by default) with `matrix_geometry.py` refinement for collapsed matrices.
-- **Unsupported Formats:** Images (`.png`, `.jpg`), archives (`.zip`), legacy binary Office files (`.xls`, `.doc`), `.pptx`, `.msg`, macro-enabled Office files (`.docm`, `.xlsm`), and executables are blocked/skipped and explicitly reported in `unsupported_attachments`.
-- **Retrieval & Verification Scope:** PostgreSQL FTS uses `'english'` stemming only (no unstemmed `'simple'` FTS index for SKUs/codes yet), cross-encoder reranking is not implemented yet, `calculate_with_decimal()` supports `sum`, `difference`, and `percentage_change` (not ratios/averages), and un-cached Excel formulas appear as formula text.
-- **Windows Host Dependency:** `security.py` requires Windows Defender CLI (`MpCmdRun.exe`) on Windows hosts.
-- **Roadmap:** See [PHASE2_IMPLEMENTATION_ROADMAP.md](PHASE2_IMPLEMENTATION_ROADMAP.md) for the planned Phase 2 milestones (M1–M4).
+- Add optional key rotation to `search.expand_query()` to mirror `answer.py` and `gemini_vision.py`.
+- Add PostgreSQL unstemmed (`simple`) FTS indexing alongside English stemming for exact part numbers/SKUs.
+- Add authentication, TLS, and rate limiting for multi-user network deployments.
+- Add asynchronous background job queueing for large PDF ingestion so uploads do not block UI sessions.
+- Expand evaluation datasets across additional non-financial business domains and languages.
+
+## 14. Licence
+
+No licence file is currently included in this repository. Before public redistribution or external reuse, confirm ownership and third-party dependency terms and add an explicit licence (for example, MIT or Apache-2.0) in a `LICENSE` file.

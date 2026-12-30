@@ -1,6 +1,7 @@
 """Local CPU embeddings, FAISS vector indexing, PostgreSQL full-text search, and hybrid RRF retrieval."""
 
 import calendar
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
@@ -19,7 +20,6 @@ from google import genai
 from google.genai import types
 import numpy as np
 import psutil
-from sentence_transformers import SentenceTransformer
 
 import config
 import database
@@ -96,6 +96,8 @@ def _get_model(model_name=None):
     name = model_name or settings["embedding_model"]
     if name in _MODEL_CACHE:
         return _MODEL_CACHE[name]
+
+    from sentence_transformers import SentenceTransformer
 
     try:
         model = SentenceTransformer(name, device="cpu", local_files_only=True)
@@ -593,6 +595,155 @@ def _publish_index_atomic(live_dir, index, mapping, manifest, expected_dim=384):
             shutil.rmtree(staging, ignore_errors=True)
 
 
+FAISS_INDEX_LOCK_FILENAME = ".faiss_index_write.lock"
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS = {}
+_THREAD_LOCK_COUNTS = threading.local()
+
+
+def _get_process_thread_lock(lock_path):
+    key = str(Path(lock_path).resolve())
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _THREAD_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def cross_process_file_lock(lock_path, timeout_seconds=30.0, poll_interval=0.02):
+    """Reentrant OS-backed cross-process lock (Windows msvcrt / POSIX fcntl) + thread lock.
+
+    Same thread re-acquiring the same resolved lock path increments a depth counter
+    instead of deadlocking. Separate threads and separate OS processes strictly serialize.
+    The OS kernel automatically releases the lock if the holding process terminates.
+    """
+    lp = Path(lock_path)
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    key = str(lp.resolve())
+    held = getattr(_THREAD_LOCK_COUNTS, "held", None)
+    if held is None:
+        held = {}
+        _THREAD_LOCK_COUNTS.held = held
+    if held.get(key, 0) > 0:
+        held[key] += 1
+        try:
+            yield lp
+        finally:
+            held[key] -= 1
+            if held[key] <= 0:
+                held.pop(key, None)
+        return
+
+    tlock = _get_process_thread_lock(lp)
+    deadline = time.monotonic() + max(0.05, float(timeout_seconds))
+    remaining = max(0.01, deadline - time.monotonic())
+    if not tlock.acquire(timeout=remaining):
+        raise TimeoutError(f"Timed out waiting for in-process lock '{lp}'.")
+    fh = None
+    locked = False
+    try:
+        fh = open(lp, "a+b")
+        fh.seek(0, os.SEEK_END)
+        if fh.tell() == 0:
+            fh.write(b"\0")
+            fh.flush()
+        fh.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            while True:
+                try:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out waiting for cross-process lock '{lp}'.")
+                    time.sleep(poll_interval)
+        else:
+            import fcntl
+
+            while True:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out waiting for cross-process lock '{lp}'.")
+                    time.sleep(poll_interval)
+        held[key] = 1
+        yield lp
+    finally:
+        held.pop(key, None)
+        if fh is not None:
+            if locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                fh.close()
+            except OSError:
+                pass
+        tlock.release()
+
+
+def recover_index_from_backup_if_incomplete(target_dir, expected_dim=None):
+    """Detect a torn live index directory and restore atomically from valid backup if present."""
+    live = Path(target_dir)
+    ok, reason, _ = verify_index_directory(live, expected_dim=expected_dim)
+    if ok:
+        return {"recovered": False, "status": "HEALTHY", "reason": None}
+    backup = None
+    for cand_name in (PREVIOUS_BACKUP_DIRNAME, "backup"):
+        cand = live / cand_name
+        if cand.is_dir():
+            backup = cand
+            break
+    if backup is None:
+        return {
+            "recovered": False,
+            "status": "NO_VALID_BACKUP",
+            "reason": f"Live invalid ({reason}); no backup directory found.",
+        }
+    b_ok, b_reason, _ = verify_index_directory(backup, expected_dim=expected_dim)
+    if not b_ok:
+        return {
+            "recovered": False,
+            "status": "NO_VALID_BACKUP",
+            "reason": f"Live invalid ({reason}); backup invalid ({b_reason}).",
+        }
+    live_files = [FAISS_INDEX_FILENAME, MAPPING_FILENAME, MANIFEST_FILENAME]
+    with cross_process_file_lock(live / FAISS_INDEX_LOCK_FILENAME):
+        staging = live / f"_recover_tmp_{uuid.uuid4().hex[:8]}"
+        staging.mkdir(parents=True, exist_ok=True)
+        try:
+            for fname in live_files:
+                shutil.copy2(backup / fname, staging / fname)
+            s_ok, s_reason, _ = verify_index_directory(staging, expected_dim=expected_dim)
+            if not s_ok:
+                return {"recovered": False, "status": "RECOVERY_FAILED", "reason": s_reason}
+            for fname in live_files:
+                os.replace(staging / fname, live / fname)
+            invalidate_index_cache(live)
+            return {"recovered": True, "status": "RECOVERED_FROM_BACKUP", "reason": reason}
+        finally:
+            if staging.exists():
+                shutil.rmtree(staging, ignore_errors=True)
+
+
 def invalidate_index_cache(target_dir=None):
     """Clear cached FAISS index and mapping for one directory or all directories safely."""
     with _INDEX_CACHE_LOCK:
@@ -685,8 +836,31 @@ def sync_faiss_index(
     document_id=None,
     chunks_override=None,
     batch_size=DEFAULT_BATCH_SIZE,
+    lock_timeout_seconds=30.0,
 ):
-    """Synchronize FAISS vector index against authoritative PostgreSQL chunks incrementally or via full rebuild."""
+    """Synchronize FAISS vector index against authoritative PostgreSQL chunks under cross-process lock."""
+    settings = config.load_env_settings(env_path=env_path)
+    target_dir = Path(vector_index_dir) if vector_index_dir else Path(settings["vector_index_dir"])
+    with cross_process_file_lock(target_dir / FAISS_INDEX_LOCK_FILENAME, timeout_seconds=lock_timeout_seconds):
+        return _sync_faiss_index_locked(
+            env_path=env_path,
+            vector_index_dir=target_dir,
+            force_rebuild=force_rebuild,
+            document_id=document_id,
+            chunks_override=chunks_override,
+            batch_size=batch_size,
+        )
+
+
+def _sync_faiss_index_locked(
+    env_path=None,
+    vector_index_dir=None,
+    force_rebuild=False,
+    document_id=None,
+    chunks_override=None,
+    batch_size=DEFAULT_BATCH_SIZE,
+):
+    """Internal locked implementation of sync_faiss_index()."""
     t0 = time.perf_counter()
     proc = psutil.Process()
     settings = config.load_env_settings(env_path=env_path)
@@ -1133,7 +1307,7 @@ def build_query_expansion_prompt(query_text, max_expansions=MAX_EXPANDED_QUERIES
 
 Rules:
 1. Preserve the EXACT original meaning and intent of the user question.
-2. Standard document titles & abbreviations: when a question refers to generic financial reports such as "financial statement", "financial-statement amounts", or "balance sheet", emit one concise query using the standard statement title (e.g. "Statement of Financial Position" for assets/liabilities/equity, "Statement of Comprehensive Net Expenditure" for income/expenditure, or "Statement of Cash Flows" for cash flows), and expand obvious acronyms (e.g. TB(SC) -> Treasury Board Subcommittee). Do NOT guess unknown facts.
+2. Standard document titles & abbreviations: when a question refers to generic business or financial reports such as "financial statement", "balance sheet", or "policy manual", emit one concise query using the standard title (e.g. "Statement of Financial Position" for assets/liabilities/equity, "Income Statement" for revenue/expenses, or "Cash Flow Statement" for cash flows), and expand obvious acronyms when clearly unambiguous. Do NOT guess unknown facts.
 3. Keep each expanded query concise (3-8 words) targeting ONE source or statement title so keyword search matches accurately; NEVER combine two alternative titles (like "Statement of Financial Position" and "Balance Sheet") into the same query.
 4. When a question compares two or more distinct sources, visuals, statements, or items (e.g. "Compare A with B"), make separate queries targeting each item/source individually so both sides are retrieved.
 5. Do NOT answer the question.
@@ -1292,7 +1466,7 @@ def _parse_date_bounds(token):
         dt = parsedate_to_datetime(s)
         d = dt.astimezone(timezone.utc).date() if dt.tzinfo else dt.date()
         return (d, d, s)
-    except Exception:
+    except (ValueError, TypeError, OverflowError, IndexError):
         pass
 
     # Explicit DD Month YYYY or Month DD, YYYY
@@ -1361,7 +1535,7 @@ def _extract_source_date_info(rec):
             "date": dt_utc.date(),
             "timestamp": dt_utc.timestamp(),
         }
-    except Exception:
+    except (ValueError, TypeError, OverflowError, IndexError):
         pass
 
     try:
@@ -1375,7 +1549,7 @@ def _extract_source_date_info(rec):
             "date": dt_utc.date(),
             "timestamp": dt_utc.timestamp(),
         }
-    except Exception:
+    except (ValueError, TypeError, OverflowError):
         pass
 
     parsed = _parse_date_bounds(raw_date)
@@ -1862,6 +2036,117 @@ def _score_metadata_boost(rec, fused_item, intent, date_bounds):
 
     cap = min(MAX_METADATA_BOOST, MAX_METADATA_BOOST_RATIO * base_rrf)
     return round(min(cap, raw_boost), 8), reasons, src_date_raw
+
+
+def _has_statement_scope_intent(query_text):
+    """Return True when a query asks about an audit opinion scope or a primary statement total."""
+    q_low = str(query_text or "").lower()
+    if re.search(r"\b(?:auditor(?:'s)?|audit)\s+opinion\b|\bopinion\s+on\s+the\s+financial\s+statements\b", q_low):
+        return True
+    if re.search(r"\b(?:misstatements?|reporting\s+threshold)\b", q_low):
+        return True
+    has_total = bool(
+        re.search(r"\btotal\s+(?:assets|liabilities|equity|income|expenditure|revenue|net\s+assets)\b", q_low)
+    )
+    has_stmt = bool(
+        re.search(
+            r"\b(?:financial[-\s]+statement|statement\s+of\s+financial\s+position|balance\s+sheet|income\s+statement|statement\s+of\s+comprehensive)\b",
+            q_low,
+        )
+    )
+    return bool(has_total and has_stmt)
+
+
+def _score_statement_scope_adjustment(query_text, rec):
+    """Generic scope-sensitive ranking adjustment for multi-opinion and primary-statement queries.
+
+    1) Auditor opinion queries: prefer primary group/consolidated audit opinions over
+       secondary/trust/separate-account opinions when no secondary scope is requested.
+    2) Primary statement total queries (e.g. 'total assets' + 'financial statement'):
+       prefer primary financial statements containing the exact requested total line label
+       over sub-note breakdown tables that omit that total label.
+
+    Uses generic financial-reporting structure only (no page numbers or document names).
+    """
+    q_low = str(query_text or "").lower()
+    sec_low = str(rec.get("section_title") or "").lower()
+    head_low = str(rec.get("content") or "")[:450].lower()
+    combined_low = f"{sec_low} {head_low}"
+
+    # --- 1. Auditor opinion scope preference ---
+    asks_audit_opinion = bool(
+        re.search(r"\b(?:auditor(?:'s)?|audit)\s+opinion\b|\bopinion\s+on\s+the\s+financial\s+statements\b", q_low)
+    )
+    if asks_audit_opinion:
+        wants_trust_or_sub = bool(
+            re.search(r"\b(?:trust\s+statement|pension\s+fund|subsidiary\s+accounts?|charity\s+accounts?)\b", q_low)
+        )
+        if not wants_trust_or_sub:
+            is_opinion_chunk = bool(
+                re.search(r"\b(?:opinion\s+on\s+financial\s+statements|certificate\s+and\s+report|independent\s+auditor|true\s+and\s+fair\s+view)\b", combined_low)
+            )
+            if is_opinion_chunk:
+                is_secondary_scope = bool(
+                    re.search(r"\b(?:trust\s+statement|pension\s+fund\s+statement|separate\s+accounts?)\b", combined_low)
+                )
+                is_primary_group_scope = bool(
+                    re.search(
+                        r"\b(?:consolidated\s+statement|group\s+(?:financial\s+statements?|accounts?)|of\s+its\s+(?:\w+\s+){0,2}group|parent\s+and\s+group|main\s+accounts?)\b",
+                        combined_low,
+                    )
+                )
+                if is_secondary_scope and not is_primary_group_scope:
+                    return -0.0200, "secondary_opinion_scope_demoted"
+                if is_primary_group_scope and not is_secondary_scope:
+                    return 0.0200, "primary_group_opinion_scope_preferred"
+
+    # --- 1b. Audit misstatement / reporting-threshold section preference ---
+    if re.search(r"\b(?:misstatements?|reporting\s+threshold)\b", q_low):
+        wants_trust_or_sub = bool(
+            re.search(r"\b(?:trust\s+statement|pension\s+fund|subsidiary\s+accounts?|charity\s+accounts?)\b", q_low)
+        )
+        if not wants_trust_or_sub:
+            is_threshold_section = bool(
+                re.search(r"\b(?:error\s+reporting\s+threshold|reporting\s+threshold)\b", combined_low)
+            )
+            has_uncorrected_def = bool(
+                re.search(r"\b(?:uncorrected\s+misstatements?|unadjusted\s+audit\s+differences?)\b", combined_low)
+            )
+            if is_threshold_section and has_uncorrected_def:
+                return 0.0180, "audit_misstatement_threshold_preferred"
+            asks_responsibilities = bool(re.search(r"\bresponsibilit(?:y|ies)\b", q_low))
+            is_generic_responsibilities = bool(
+                re.search(r"\bauditor'?s\s+responsibilit(?:y|ies)\s+for\s+the\s+audit\b", sec_low)
+            )
+            if is_generic_responsibilities and not asks_responsibilities and not is_threshold_section:
+                return -0.0150, "generic_auditor_responsibilities_demoted"
+
+    # --- 2. Primary financial-statement total vs sub-note breakdown preference ---
+    m_total = re.search(
+        r"\b(total\s+(?:assets|liabilities|equity|income|expenditure|revenue|net\s+assets))\b",
+        q_low,
+    )
+    asks_statement = bool(
+        re.search(r"\b(?:financial[-\s]+statement|statement\s+of\s+financial\s+position|balance\s+sheet|income\s+statement|statement\s+of\s+comprehensive)\b", q_low)
+    )
+    if m_total and asks_statement and rec.get("content_type") == "table":
+        target_metric = re.sub(r"\s+", " ", m_total.group(1)).strip()
+        full_low = f"{sec_low} {str(rec.get('content') or '').lower()}"
+        is_primary_stmt = bool(
+            re.search(
+                r"\b(?:consolidated\s+statement\s+of|statement\s+of\s+financial\s+position|balance\s+sheet|income\s+statement|statement\s+of\s+comprehensive)\b",
+                combined_low,
+            )
+        )
+        has_target_metric = target_metric in full_low
+        if is_primary_stmt and has_target_metric:
+            return 0.0140, "primary_statement_total_match"
+        if is_primary_stmt and not has_target_metric:
+            return 0.0060, "primary_statement_scope_match"
+        if not is_primary_stmt and not has_target_metric:
+            return -0.0080, "subitem_table_without_requested_total"
+
+    return 0.0, None
 
 
 def _extract_generic_exact_signals(query_text):
@@ -2644,15 +2929,29 @@ def search_hybrid(
         )
         total_unique_fused = len(fused_all)
 
-        # Hydrate candidates for exact-signal or metadata scoring when applicable
+        # Hydrate candidates for exact-signal, metadata, or statement/opinion scope scoring when applicable
         money_pct_sigs, acronym_sigs = _extract_generic_exact_signals(clean_q)
         has_exact_signals = bool(money_pct_sigs or acronym_sigs)
+        has_scope_intent = _has_statement_scope_intent(clean_q)
         hydrate_cap = (
             max(int(top_k) * 3, 25)
-            if (meta_trace["soft_preferences_active"] or has_exact_signals)
+            if (meta_trace["soft_preferences_active"] or has_exact_signals or has_scope_intent)
             else int(top_k)
         )
-        fused_slice = fused_all[:hydrate_cap]
+        fused_slice = list(fused_all[:hydrate_cap])
+        # Ensure strong original-query candidates cannot be completely evicted by expanded queries before scope scoring
+        if has_scope_intent and extra_pairs:
+            slice_cids = {str(x["chunk_id"]) for x in fused_slice}
+            orig_top_cids = {
+                str(r["chunk_id"])
+                for r in (list(orig_sem[:10]) + list(orig_fts[:10]))
+                if r.get("chunk_id")
+            }
+            for item in fused_all[hydrate_cap:]:
+                cid_i = str(item["chunk_id"])
+                if cid_i in orig_top_cids and cid_i not in slice_cids:
+                    fused_slice.append(item)
+                    slice_cids.add(cid_i)
 
         if fused_slice:
             top_cids = [item["chunk_id"] for item in fused_slice]
@@ -2871,6 +3170,7 @@ def search_hybrid(
 
         scored_results = []
         soft_reasons_seen = set(meta_trace.get("metadata_reasons_applied") or [])
+        scope_adj_applied = False
         for item in fused_slice:
             cid = item["chunk_id"]
             rec = pg_records.get(cid)
@@ -2887,6 +3187,12 @@ def search_hybrid(
                 d_info = _extract_source_date_info(rec)
                 src_date_raw = d_info["raw_date"] if d_info else None
                 boost, reasons = 0.0, []
+
+            scope_adj, scope_reason = _score_statement_scope_adjustment(query_text, rec)
+            if scope_reason:
+                reasons = list(reasons) + [scope_reason]
+                boost = round(boost + scope_adj, 8)
+                scope_adj_applied = True
 
             combined_reasons = list(dict.fromkeys(list(meta_trace.get("metadata_reasons_applied") or []) + reasons))
             for r in combined_reasons:
@@ -2930,7 +3236,7 @@ def search_hybrid(
                 "matched_table_rows": matched_rows_by_parent.get(cid, [])[:3],
             })
 
-        if meta_trace["soft_preferences_active"]:
+        if meta_trace["soft_preferences_active"] or scope_adj_applied:
             scored_results.sort(
                 key=lambda x: (
                     -round(x["effective_score"], 12),
@@ -3170,7 +3476,15 @@ def _select_text_context(orig, same_doc_pool):
         if not orig_pages or (set(x.get("page_numbers") or []) & orig_pages)
     ]
     same_parent_radius = 2 if (len(same_page_siblings) >= 3) else 1
-    selected.extend(_adjacent_from_sorted(orig, same_parent, "adjacent_context", 4, "same_parent_text", max_each_side=same_parent_radius))
+    # Elevate exact same-parent + same-section + same-page siblings (priority 2) so split opinion/clause sections stay intact
+    is_same_section_multi_chunk = bool(orig_sec) and any(
+        str(x.get("chunk_id") or "") != cid
+        and str(x.get("section_title") or "").strip().lower() == orig_sec
+        and (not orig_pages or bool(set(x.get("page_numbers") or []) & orig_pages))
+        for x in same_parent
+    )
+    sib_priority = 2 if is_same_section_multi_chunk else 4
+    selected.extend(_adjacent_from_sorted(orig, same_parent, "adjacent_context", sib_priority, "same_parent_text", max_each_side=same_parent_radius))
 
     # 3. Same-section adjacent fallback only if same_parent didn't provide neighbors and section_title exists
     if not has_standalone_parent and len(same_parent) <= 1 and orig_sec:
@@ -3617,8 +3931,9 @@ def expand_retrieved_context(
     ordered_contexts = sorted(
         selected_by_cid.values(),
         key=lambda c: (
-            int(c.get("context_priority") or 9),
+            0 if c.get("context_role") == "email_context" else 1,
             int(c.get("origin_rank") or 99),
+            int(c.get("context_priority") or 9),
             _first_page_num(c),
             int((c.get("relationships") or {}).get("part_index") or 0),
             str(c.get("chunk_id") or ""),

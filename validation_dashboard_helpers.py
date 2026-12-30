@@ -411,20 +411,26 @@ def compute_page_verification(
             if str(n) not in errors:
                 errors.append(str(n))
 
-    # Determine status strictly without conflating stored_count > 0 with COMPLETE
-    observed_statuses: set[str] = set()
+    # Determine status strictly from authoritative sources (canonical_page + PostgreSQL chunks),
+    # falling back to legacy raw Docling status only when authoritative status is unavailable.
+    authoritative_statuses: set[str] = set()
     if canon is not None:
         st_c = str((canon.get("quality_and_uncertainty") or {}).get("extraction_status") or "").upper()
-        if st_c:
-            observed_statuses.add(st_c)
-    if docl is not None:
-        st_d = str(docl.get("status") or "").upper()
-        if st_d:
-            observed_statuses.add(st_d)
+        if st_c and st_c != "UNKNOWN":
+            authoritative_statuses.add(st_c)
     for ch in page_chunks:
         st_ch = str((ch.get("quality_status") or {}).get("extraction_status") or "").upper()
-        if st_ch:
-            observed_statuses.add(st_ch)
+        if st_ch and st_ch != "UNKNOWN":
+            authoritative_statuses.add(st_ch)
+
+    if authoritative_statuses:
+        observed_statuses = authoritative_statuses
+    else:
+        observed_statuses = set()
+        if docl is not None:
+            st_d = str(docl.get("status") or "").upper()
+            if st_d and st_d != "UNKNOWN":
+                observed_statuses.add(st_d)
 
     if page_number in failed_pages_meta or "FAILED" in observed_statuses:
         final_status = "FAILED"
@@ -434,7 +440,7 @@ def compute_page_verification(
         final_status = "NEEDS_REVIEW"
     elif "PARTIAL" in observed_statuses:
         final_status = "PARTIAL"
-    elif "COMPLETE" in observed_statuses and content_produced and page_chunks and not errors:
+    elif "COMPLETE" in observed_statuses and content_produced and page_chunks:
         final_status = "COMPLETE"
     elif page_chunks and not observed_statuses:
         final_status = "PARTIAL"

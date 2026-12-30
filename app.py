@@ -15,7 +15,12 @@ uploaded_eml = st.file_uploader("Select an incoming .eml email file", type=["eml
 
 if uploaded_eml is not None:
     st.info(f"Ready to process: **{uploaded_eml.name}** ({uploaded_eml.size:,} bytes)")
-    if st.button("Process Email", type="primary"):
+    if uploaded_eml.size > main.DEFAULT_MAX_EML_BYTES:
+        st.error(
+            f"File exceeds the maximum allowed upload size of "
+            f"{main.DEFAULT_MAX_EML_BYTES // (1024 * 1024)} MB."
+        )
+    elif st.button("Process Email", type="primary"):
         with st.spinner("Running security scan, extraction, chunking, database storage, and FAISS sync..."):
             proc_result = main.process_uploaded_email_bytes(
                 filename=uploaded_eml.name,

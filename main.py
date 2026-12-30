@@ -1,12 +1,18 @@
 """Main pipeline orchestrator and FastAPI service for grounded document question answering."""
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import gc
 import hashlib
 from html.parser import HTMLParser
+import json
+import os
 from pathlib import Path
 import re
+import threading
+import time
 from typing import Optional
+import uuid
 
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
@@ -17,6 +23,7 @@ import pymupdf
 import answer
 import chunker
 import config
+import conservation_checker
 import database
 import document_processor
 import email_processor
@@ -476,6 +483,108 @@ def _crop_region_to_png(image_path, bbox_px, out_crop_path, padding=12):
         cropped = im.crop((x0, y0, x1, y1))
         cropped.save(out_crop_path)
         return [x0, y0, x1, y1]
+
+
+def _run_pdf_conservation_check(pdf_path, canon_pages):
+    """Run source-to-extraction conservation check on a PDF one page at a time."""
+    path = Path(str(pdf_path or ""))
+    if not path.is_file():
+        return {
+            "format": "pdf",
+            "status": "ERROR",
+            "pages_checked": 0,
+            "pages_pass": 0,
+            "pages_review_needed": 0,
+            "pages_not_applicable": 0,
+            "warnings": [f"Source PDF file not found for conservation check: {path}"],
+        }
+    pdf_doc = None
+    pages_pass = 0
+    pages_review = 0
+    pages_na = 0
+    warnings = []
+    try:
+        pdf_doc = pymupdf.open(str(path))
+        for cp in canon_pages or []:
+            pg_num = int(cp.get("physical_page_number") or 0)
+            native_text = ""
+            if 1 <= pg_num <= len(pdf_doc):
+                native_text = pdf_doc[pg_num - 1].get_text("text") or ""
+            res = conservation_checker.check_pdf_page_conservation(native_text, cp)
+            st = res.get("status")
+            if st == "PASS":
+                pages_pass += 1
+            elif st == "REVIEW_NEEDED":
+                pages_review += 1
+                warnings.append(f"Page {pg_num}: {'; '.join(res.get('warnings') or ['REVIEW_NEEDED'])}")
+            else:
+                pages_na += 1
+    except Exception as exc:
+        logger.warning("PDF conservation check error for %s: %s: %s", path.name, type(exc).__name__, exc)
+        return {
+            "format": "pdf",
+            "status": "ERROR",
+            "pages_checked": pages_pass + pages_review,
+            "pages_pass": pages_pass,
+            "pages_review_needed": pages_review,
+            "pages_not_applicable": pages_na,
+            "error": f"{type(exc).__name__}: {exc}",
+            "warnings": [f"Conservation check failed: {type(exc).__name__}: {exc}"],
+        }
+    finally:
+        if pdf_doc is not None:
+            pdf_doc.close()
+
+    checked = pages_pass + pages_review
+    if checked == 0:
+        status = "NOT_APPLICABLE"
+        warnings.append("No native PDF text present (scanned/image PDF); native conservation check not applicable.")
+    elif pages_review > 0:
+        status = "REVIEW_NEEDED"
+    else:
+        status = "PASS"
+    return {
+        "format": "pdf",
+        "status": status,
+        "pages_checked": checked,
+        "pages_pass": pages_pass,
+        "pages_review_needed": pages_review,
+        "pages_not_applicable": pages_na,
+        "warnings": warnings[:25],
+    }
+
+
+def _run_document_conservation_check(file_path, file_format, unit_records):
+    """Run format-appropriate source-to-extraction conservation check without blocking ingestion."""
+    fmt = str(file_format or "").strip().lower()
+    path = Path(str(file_path or ""))
+    if fmt not in ("csv", "xlsx", "docx"):
+        return {
+            "format": fmt or "unknown",
+            "status": "NOT_APPLICABLE",
+            "warnings": [f"No independent source-to-extraction conservation method defined for format '{fmt or 'unknown'}'."],
+        }
+    if not path.is_file():
+        return {
+            "format": fmt,
+            "status": "ERROR",
+            "error": f"Source file not found: {path}",
+            "warnings": [f"Source file not found for conservation check: {path}"],
+        }
+    try:
+        if fmt == "csv":
+            return conservation_checker.check_csv_conservation(path, unit_records)
+        if fmt == "xlsx":
+            return conservation_checker.check_xlsx_conservation(path, unit_records)
+        return conservation_checker.check_docx_conservation(path, unit_records)
+    except Exception as exc:
+        logger.warning("Conservation check error (%s) for %s: %s: %s", fmt, path.name, type(exc).__name__, exc)
+        return {
+            "format": fmt,
+            "status": "ERROR",
+            "error": f"{type(exc).__name__}: {exc}",
+            "warnings": [f"Conservation check failed: {type(exc).__name__}: {exc}"],
+        }
 
 
 def _extract_pdf_attachment_to_chunks(
@@ -990,6 +1099,8 @@ def _extract_pdf_attachment_to_chunks(
     else:
         final_quality_status = "COMPLETE"
 
+    conservation_result = _run_pdf_conservation_check(pdf_path, canon_pages)
+
     doc_row = {
         "document_id": doc_id,
         "original_filename": original_filename,
@@ -1004,6 +1115,7 @@ def _extract_pdf_attachment_to_chunks(
             "parent_email": dict(email_link_meta),
             "extraction_statuses": extraction_statuses,
             "final_quality_status": final_quality_status,
+            "conservation_check": conservation_result,
             "pages_attempted": total_pages,
             "pages_returned_by_extractor": pages_returned_by_extractor,
             "docling_pages_requested": len(docling_pages),
@@ -1088,6 +1200,8 @@ def _extract_non_pdf_attachment_to_chunks(
     else:
         final_quality_status = "COMPLETE"
 
+    conservation_result = _run_document_conservation_check(file_path, file_format, unit_records)
+
     doc_row = {
         "document_id": doc_id,
         "original_filename": original_filename,
@@ -1103,6 +1217,7 @@ def _extract_non_pdf_attachment_to_chunks(
             "parent_email": dict(email_link_meta),
             "extraction_statuses": extraction_statuses,
             "final_quality_status": final_quality_status,
+            "conservation_check": conservation_result,
             "pages_attempted": total_units,
             "pages_succeeded": units_complete,
             "pages_partial": units_partial,
@@ -1388,11 +1503,13 @@ def process_email_file(
                 "chunks_stored": 0,
                 "page_coverage_preserved": bool(ameta.get("page_coverage_preserved", bool(att_chunks))),
                 "final_quality_status": fq_status,
+                "conservation_check": ameta.get("conservation_check"),
                 "error": None,
             }
             att_rec["document_id"] = att_doc_row["document_id"]
             att_rec["chunks_created"] = len(att_chunks)
             att_rec["chunks_stored"] = 0
+            att_rec["conservation_check"] = ameta.get("conservation_check")
             att_rec["diagnostics"] = diag
 
             if not att_chunks:
@@ -1462,15 +1579,18 @@ def process_email_file(
         f"Created {len(eml_chunks)} email chunk(s) and {total_att_chunks} attachment chunk(s) via Stage 10 chunking.",
     )
 
-    # 6. Store email + safe extracted attachments in PostgreSQL (never overwriting existing Treasury docs)
+    # 6. Store email + safe extracted attachments in PostgreSQL (never overwriting existing docs)
     total_chunks_stored = 0
+    committed_doc_ids = []
     try:
         eml_ing = database.ingest_document_chunks(eml_doc_row, eml_chunks, env_path=env_path)
         total_chunks_stored += eml_ing["chunks_upserted"]
+        committed_doc_ids.append(eml_doc_row["document_id"])
         for att_doc_row, att_chunks, att_rec in docs_and_chunks_to_store:
             att_ing = database.ingest_document_chunks(att_doc_row, att_chunks, env_path=env_path)
             upserted = int(att_ing["chunks_upserted"])
             total_chunks_stored += upserted
+            committed_doc_ids.append(att_doc_row["document_id"])
             att_rec["chunks_stored"] = upserted
             if isinstance(att_rec.get("diagnostics"), dict):
                 att_rec["diagnostics"]["chunks_stored"] = upserted
@@ -1501,20 +1621,31 @@ def process_email_file(
         result["status"] = "FAILED"
         return result
 
+    # Record durable pending-sync marker BEFORE calling FAISS sync so interrupted runs are recoverable
+    pending_payload = _record_faiss_sync_pending(target_vec_dir, committed_doc_ids)
+    expected_gen = pending_payload["generation"]
+
     # 7. Synchronize FAISS incrementally without rebuilding/losing existing chunks
     try:
-        sync_res = search.sync_faiss_index(env_path=env_path, vector_index_dir=target_vec_dir)
+        with cross_process_file_lock(_faiss_index_lock_path(target_vec_dir)):
+            sync_res = search.sync_faiss_index(env_path=env_path, vector_index_dir=target_vec_dir)
+        cleared, _post = _clear_faiss_sync_pending(target_vec_dir, expected_generation=expected_gen)
         result["faiss_sync"] = sync_res
+        result["faiss_sync_pending"] = not cleared
         _emit(
             "FAISS synchronization completed",
-            "PASS",
-            f"FAISS synced: +{sync_res.get('added_chunks', 0)} chunk(s), total_indexed_chunks={sync_res.get('total_indexed_chunks')}, total_indexed_vectors={sync_res.get('total_indexed_vectors')}.",
+            "PASS" if cleared else "WARN",
+            f"FAISS synced: +{sync_res.get('added_chunks', 0)} chunk(s), total_indexed_chunks={sync_res.get('total_indexed_chunks')}, total_indexed_vectors={sync_res.get('total_indexed_vectors')}"
+            + ("" if cleared else " (newer pending commit preserved)."),
         )
     except Exception as exc:
-        err = f"FAISS synchronization failed: {exc}"
+        safe_sync_err = config.sanitize_connection_error(exc, settings.get("database_url", ""))
+        _record_faiss_sync_pending(target_vec_dir, committed_doc_ids, error_message=safe_sync_err)
+        err = f"FAISS synchronization failed (pending reconciliation recorded): {safe_sync_err}"
         errors.append(err)
         _emit("FAISS synchronization completed", "FAILED", err)
         result["attachments"] = scanned_attachments
+        result["faiss_sync_pending"] = True
         result["status"] = "FAILED"
         return result
 
@@ -1543,6 +1674,241 @@ def process_email_file(
     return result
 
 
+FAISS_SYNC_PENDING_FILENAME = "faiss_sync_pending.json"
+FAISS_MARKER_LOCK_FILENAME = ".faiss_sync_pending.lock"
+FAISS_INDEX_LOCK_FILENAME = search.FAISS_INDEX_LOCK_FILENAME
+cross_process_file_lock = search.cross_process_file_lock
+
+
+def _faiss_sync_marker_path(vector_index_dir=None, env_path=None):
+    if vector_index_dir:
+        return Path(vector_index_dir) / FAISS_SYNC_PENDING_FILENAME
+    settings = config.load_env_settings(env_path=env_path)
+    return Path(settings["vector_index_dir"]) / FAISS_SYNC_PENDING_FILENAME
+
+
+def _faiss_marker_lock_path(vector_index_dir):
+    return Path(vector_index_dir) / FAISS_MARKER_LOCK_FILENAME
+
+
+def _faiss_index_lock_path(vector_index_dir):
+    return Path(vector_index_dir) / FAISS_INDEX_LOCK_FILENAME
+
+
+def _atomic_write_marker(marker, payload):
+    """Write marker using a PID+UUID unique temp file, flush, fsync, and atomic os.replace."""
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    tmp = marker.parent / f".{marker.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, indent=2))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, marker)
+    except Exception:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def _record_faiss_sync_pending(vector_index_dir, document_ids, error_message=None):
+    """Atomically persist a durable pending-FAISS-sync marker with monotonic generation."""
+    marker = _faiss_sync_marker_path(vector_index_dir=vector_index_dir)
+    with cross_process_file_lock(_faiss_marker_lock_path(vector_index_dir)):
+        existing = {}
+        if marker.is_file():
+            try:
+                parsed = json.loads(marker.read_text(encoding="utf-8"))
+                existing = parsed if isinstance(parsed, dict) else {}
+            except (OSError, ValueError):
+                existing = {}
+        prev_gen = int(existing.get("generation") or 0)
+        new_gen = prev_gen + 1
+        merged_ids = sorted(
+            {str(d) for d in (existing.get("document_ids") or []) if d}
+            | {str(d) for d in (document_ids or []) if d}
+        )
+        attempts = int(existing.get("attempts") or 0) + (1 if error_message else 0)
+        payload = {
+            "pending": True,
+            "generation": new_gen,
+            "document_ids": merged_ids,
+            "recorded_at": existing.get("recorded_at") or datetime.now(timezone.utc).isoformat(),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "attempts": attempts,
+            "last_error": str(error_message) if error_message else existing.get("last_error"),
+        }
+        _atomic_write_marker(marker, payload)
+        return payload
+
+
+def _clear_faiss_sync_pending(vector_index_dir, expected_generation=None):
+    """Conditionally remove the pending-FAISS-sync marker only if its generation matches.
+
+    Returns (cleared: bool, current_health: dict).
+    """
+    marker = _faiss_sync_marker_path(vector_index_dir=vector_index_dir)
+    with cross_process_file_lock(_faiss_marker_lock_path(vector_index_dir)):
+        if not marker.exists():
+            return True, {
+                "sync_pending": False,
+                "generation": 0,
+                "document_ids": [],
+                "attempts": 0,
+                "last_error": None,
+                "marker_path": str(marker),
+            }
+        if expected_generation is not None:
+            try:
+                cur = json.loads(marker.read_text(encoding="utf-8"))
+                cur_gen = int(cur.get("generation") or 0) if isinstance(cur, dict) else -1
+            except (OSError, ValueError):
+                # Corrupt/unreadable marker must NOT be blindly deleted
+                return False, {
+                    "sync_pending": True,
+                    "generation": -1,
+                    "document_ids": [],
+                    "attempts": 0,
+                    "last_error": "Unreadable sync marker preserved during conditional clear.",
+                    "marker_path": str(marker),
+                }
+            if cur_gen != int(expected_generation):
+                return False, {
+                    "sync_pending": bool(cur.get("pending", True)),
+                    "generation": cur_gen,
+                    "document_ids": list(cur.get("document_ids") or []),
+                    "attempts": int(cur.get("attempts") or 0),
+                    "last_error": cur.get("last_error"),
+                    "recorded_at": cur.get("recorded_at"),
+                    "updated_at": cur.get("updated_at"),
+                    "marker_path": str(marker),
+                }
+        marker.unlink()
+        return True, {
+            "sync_pending": False,
+            "generation": 0,
+            "document_ids": [],
+            "attempts": 0,
+            "last_error": None,
+            "marker_path": str(marker),
+        }
+
+
+def get_faiss_sync_health(vector_index_dir=None, env_path=None):
+    """Report durable PostgreSQL-to-FAISS reconciliation status without mutating stores."""
+    marker = _faiss_sync_marker_path(vector_index_dir=vector_index_dir, env_path=env_path)
+    if not marker.is_file():
+        return {
+            "sync_pending": False,
+            "generation": 0,
+            "document_ids": [],
+            "attempts": 0,
+            "last_error": None,
+            "marker_path": str(marker),
+        }
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("Marker root is not a JSON object.")
+    except (OSError, ValueError) as exc:
+        return {
+            "sync_pending": True,
+            "generation": -1,
+            "document_ids": [],
+            "attempts": 0,
+            "last_error": f"Unreadable sync marker: {exc}",
+            "marker_path": str(marker),
+        }
+    return {
+        "sync_pending": bool(data.get("pending", True)),
+        "generation": int(data.get("generation") or 0),
+        "document_ids": list(data.get("document_ids") or []),
+        "attempts": int(data.get("attempts") or 0),
+        "last_error": data.get("last_error"),
+        "recorded_at": data.get("recorded_at"),
+        "updated_at": data.get("updated_at"),
+        "marker_path": str(marker),
+    }
+
+
+def reconcile_pending_faiss_sync(env_path=None, vector_index_dir=None, lock_timeout_seconds=30.0):
+    """Idempotently retry FAISS synchronization with generation check & cross-process lock.
+
+    Never clears newer pending work committed while synchronization was running (fixes P3-01).
+    Uses separate leaf marker lock and index write lock to prevent deadlocks (fixes P3-02).
+    """
+    target_vec_dir = (
+        Path(vector_index_dir)
+        if vector_index_dir
+        else Path(config.load_env_settings(env_path=env_path)["vector_index_dir"])
+    )
+    marker = _faiss_sync_marker_path(vector_index_dir=target_vec_dir)
+
+    # Snapshot current marker generation under brief leaf lock
+    with cross_process_file_lock(_faiss_marker_lock_path(target_vec_dir), timeout_seconds=lock_timeout_seconds):
+        if not marker.is_file():
+            return {
+                "reconciled": False,
+                "status": "UP_TO_DATE",
+                "health": get_faiss_sync_health(vector_index_dir=target_vec_dir),
+            }
+        try:
+            cur = json.loads(marker.read_text(encoding="utf-8"))
+            if not isinstance(cur, dict):
+                raise ValueError("Marker root is not a JSON object.")
+            expected_gen = int(cur.get("generation") or 0)
+            pending_ids = list(cur.get("document_ids") or [])
+        except (OSError, ValueError):
+            # Normalize corrupt marker to a fresh generation so it can be cleared safely only if unchanged
+            norm = _atomic_write_marker(
+                marker,
+                {
+                    "pending": True,
+                    "generation": 1,
+                    "document_ids": [],
+                    "recorded_at": datetime.now(timezone.utc).isoformat(),
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                    "attempts": 0,
+                    "last_error": "Normalized corrupt sync marker prior to reconciliation.",
+                },
+            )
+            del norm
+            expected_gen = 1
+            pending_ids = []
+
+    # Run FAISS index sync under index write lock (marker lock NOT held so concurrent commits succeed)
+    try:
+        with cross_process_file_lock(_faiss_index_lock_path(target_vec_dir), timeout_seconds=lock_timeout_seconds):
+            sync_res = search.sync_faiss_index(env_path=env_path, vector_index_dir=target_vec_dir)
+    except Exception as exc:
+        db_url = config.load_env_settings(env_path=env_path).get("database_url", "")
+        safe_err = config.sanitize_connection_error(exc, db_url)
+        _record_faiss_sync_pending(target_vec_dir, pending_ids, error_message=safe_err)
+        return {
+            "reconciled": False,
+            "status": "FAILED",
+            "error": safe_err,
+            "health": get_faiss_sync_health(vector_index_dir=target_vec_dir),
+        }
+
+    # Conditionally clear ONLY if generation has not advanced during sync
+    cleared, post_health = _clear_faiss_sync_pending(target_vec_dir, expected_generation=expected_gen)
+    return {
+        "reconciled": True,
+        "status": "SYNCED" if cleared else "PARTIAL_NEWER_PENDING",
+        "marker_cleared": cleared,
+        "expected_generation": expected_gen,
+        "faiss_sync": sync_res,
+        "health": post_health,
+    }
+
+
+DEFAULT_MAX_EML_BYTES = 100 * 1024 * 1024  # 100 MB max uploaded .eml payload
+
+
 def process_uploaded_email_bytes(
     filename,
     raw_bytes,
@@ -1552,8 +1918,25 @@ def process_uploaded_email_bytes(
     scan_fn=None,
     status_callback=None,
     use_docling_for_scanned=True,
+    max_eml_bytes=DEFAULT_MAX_EML_BYTES,
 ):
     """Save uploaded .eml bytes safely into an isolated workspace and run process_email_file()."""
+    if max_eml_bytes and len(raw_bytes) > int(max_eml_bytes):
+        err = (
+            f"Uploaded email '{filename}' exceeds size limit "
+            f"({len(raw_bytes)} bytes > {int(max_eml_bytes)} bytes)."
+        )
+        return {
+            "success": False,
+            "status": "FAILED",
+            "stages": [{"step": "Email received", "status": "FAILED", "message": err}],
+            "email": None,
+            "attachments": [],
+            "unsupported_attachments": [],
+            "faiss_sync": None,
+            "warnings": [],
+            "errors": [err],
+        }
     settings = config.load_env_settings(env_path=env_path)
     base_uploads = Path(uploads_root) if uploads_root else (Path(settings["data_dir"]) / "uploads")
     sha = hashlib.sha256(raw_bytes).hexdigest()
@@ -1621,6 +2004,7 @@ def create_fastapi_app():
             "database_configured": bool(db_cfg.get("configured")),
             "database_ready": bool(db_cfg.get("configured") and not db_cfg.get("error")),
             "vector_cache": cache_stats,
+            "faiss_sync_health": get_faiss_sync_health(),
         }
 
     @fastapi_app.post("/ask")

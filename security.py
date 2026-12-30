@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 import hashlib
+import os
 from pathlib import Path
 import re
 import shutil
@@ -37,13 +38,16 @@ def get_defender_version(exe_path):
     """Retrieve the ProductVersion of MpCmdRun.exe without using shell=True."""
     exe = Path(exe_path)
     try:
-        ps_command = f"(Get-Item -LiteralPath '{exe}').VersionInfo.ProductVersion"
+        ps_env = dict(os.environ)
+        ps_env["DIS_DEFENDER_EXE"] = str(exe)
+        ps_command = "(Get-Item -LiteralPath $env:DIS_DEFENDER_EXE).VersionInfo.ProductVersion"
         result = subprocess.run(
             ["powershell", "-NoProfile", "-Command", ps_command],
             capture_output=True,
             text=True,
             timeout=10,
             shell=False,
+            env=ps_env,
         )
         version = result.stdout.strip()
         if result.returncode == 0 and version:

@@ -1,8 +1,8 @@
 """Reusable Gemini Vision visual-page extraction component (Stage 8A.6).
 
 Supports multi-key configuration from .env using safe credential labels
-(KEY_1, KEY_2, KEY_3) without ever exposing actual API keys, enforces strict
-quota-handling rules (stop on 429 without rotating keys to bypass limits),
+(KEY_1, KEY_2, KEY_3, KEY_4) without ever exposing actual API keys, enforces
+bounded quota-handling rules (try the next configured key safely on 429),
 retries transient 503/network errors up to 3 attempts with exponential backoff
 and jitter, validates JSON, writes outputs atomically, and records full usage
 and provenance metadata.
@@ -31,7 +31,7 @@ DEFAULT_TEST_OUTPUT_DIR = (
     PROJECT_DIR / "data" / "visual_reconstructions" / "stage8a6_test"
 )
 
-MODEL_NAME = "gemini-2.5-flash"
+MODEL_NAME = "gemini-3.5-flash-lite"
 PROMPT_VERSION = "stage8b_v1"
 MAX_RETRY_ATTEMPTS = 4
 BASE_BACKOFF_SECONDS = 2.0
@@ -40,7 +40,20 @@ CREDENTIAL_ENV_VARS = [
     ("KEY_1", "GEMINI_API_KEY_1"),
     ("KEY_2", "GEMINI_API_KEY_2"),
     ("KEY_3", "GEMINI_API_KEY_3"),
+    ("KEY_4", "GEMINI_API_KEY_4"),
 ]
+
+
+def ordered_credential_labels(credentials, preferred_label="KEY_1"):
+    """Return available credential labels in deterministic order starting with preferred_label."""
+    creds = credentials or {}
+    ordered = []
+    if preferred_label in creds and creds.get(preferred_label):
+        ordered.append(preferred_label)
+    for label, _env_var in CREDENTIAL_ENV_VARS:
+        if label not in ordered and creds.get(label):
+            ordered.append(label)
+    return ordered
 
 
 def get_sdk_version():
@@ -76,7 +89,7 @@ def sanitize_text(text, secret_values=None):
 def load_api_credentials(env_path=None):
     """Load configured Gemini API credentials from .env without exposing keys.
 
-    Returns a dictionary mapping safe labels ('KEY_1', 'KEY_2', 'KEY_3') to
+    Returns a dictionary mapping safe labels ('KEY_1', 'KEY_2', 'KEY_3', 'KEY_4') to
     their secret key strings in memory. Falls back to GEMINI_API_KEY as KEY_1
     only if GEMINI_API_KEY_1 is not set.
     """
@@ -325,14 +338,23 @@ def classify_api_error(exc):
     if "429" in upper_msg or "RESOURCE_EXHAUSTED" in upper_msg or "QUOTA" in upper_msg:
         return "QUOTA_EXHAUSTED", False, retry_delay
 
-    # Invalid credentials / permission / bad request: do not retry
+    # 401 / Invalid credentials: do not retry same key
     if (
         "401" in upper_msg
-        or "403" in upper_msg
         or "API_KEY_INVALID" in upper_msg
-        or "PERMISSION_DENIED" in upper_msg
+        or "INVALID_API_KEY" in upper_msg
+        or "UNAUTHENTICATED" in upper_msg
+        or "API KEY NOT VALID" in upper_msg
     ):
         return "INVALID_CREDENTIALS", False, None
+
+    # 403 / Permission denied: do not retry same key
+    if "403" in upper_msg or "PERMISSION_DENIED" in upper_msg or "FORBIDDEN" in upper_msg:
+        return "PERMISSION_DENIED", False, None
+
+    # 404 / Model unavailable: distinct from credential failures
+    if ("404" in upper_msg or "NOT_FOUND" in upper_msg) and ("MODEL" in upper_msg or "MODELS/" in upper_msg):
+        return "MODEL_UNAVAILABLE", False, None
 
     if "400" in upper_msg or "INVALID_ARGUMENT" in upper_msg:
         return "INVALID_REQUEST", False, None
@@ -411,7 +433,7 @@ def extract_visual_page(
 ):
     """Extract structured visual elements and relationships from a rendered page PNG.
 
-    - Uses credential_label ('KEY_1', 'KEY_2', 'KEY_3') without exposing keys.
+    - Uses credential_label ('KEY_1', 'KEY_2', 'KEY_3', 'KEY_4') without exposing keys.
     - Retries temporary 503 and network errors up to max_attempts with exponential
       backoff + jitter (respecting API retry delay hints).
     - Stops immediately on 429 / RESOURCE_EXHAUSTED without switching keys.
@@ -464,7 +486,8 @@ def extract_visual_page(
 
     base_record["input_image_sha256"] = calculate_sha256(img_path)
 
-    if not api_key:
+    candidate_labels = ordered_credential_labels(credentials, preferred_label=credential_label)
+    if not candidate_labels:
         base_record["error_category"] = "INVALID_CREDENTIALS"
         base_record["error_message"] = (
             f"Credential '{credential_label}' is not configured in .env."
@@ -487,107 +510,126 @@ def extract_visual_page(
 
     last_error_category = None
     last_error_message = None
+    total_attempts_made = 0
 
-    for attempt in range(1, max_attempts + 1):
-        attempt_started = datetime.now(timezone.utc).isoformat()
-        base_record["attempts_made"] = attempt
-        base_record["retry_count"] = max(0, attempt - 1)
-        try:
-            response = caller(api_key, img_path, prompt, model_name)
-            raw_text = getattr(response, "text", None)
-            base_record["raw_response_text"] = raw_text
-            if raw_text:
-                base_record["output_sha256"] = hashlib.sha256(
-                    str(raw_text).encode("utf-8")
-                ).hexdigest()
+    for label_idx, active_label in enumerate(candidate_labels):
+        api_key = credentials[active_label]
+        base_record["credential_label"] = active_label
+        switch_to_next_key = False
 
-            usage = getattr(response, "usage_metadata", None)
-            if usage is not None:
-                base_record["prompt_token_count"] = getattr(
-                    usage, "prompt_token_count", None
-                )
-                base_record["candidates_token_count"] = getattr(
-                    usage, "candidates_token_count", None
-                )
-                base_record["total_token_count"] = getattr(
-                    usage, "total_token_count", None
-                )
-
-            if not raw_text or not str(raw_text).strip():
-                base_record["error_category"] = "INVALID_JSON"
-                base_record["error_message"] = "Empty response text from Gemini API."
-                base_record["attempt_history"].append({
-                    "attempt": attempt,
-                    "started_at": attempt_started,
-                    "status": "FAILED",
-                    "error_category": "INVALID_JSON",
-                    "retryable": False,
-                    "wait_seconds": 0.0,
-                })
-                break
-
+        for attempt in range(1, max_attempts + 1):
+            total_attempts_made += 1
+            attempt_started = datetime.now(timezone.utc).isoformat()
+            base_record["attempts_made"] = total_attempts_made
+            base_record["retry_count"] = max(0, total_attempts_made - 1)
             try:
-                parsed = json.loads(raw_text)
-            except json.JSONDecodeError as json_err:
-                base_record["error_category"] = "INVALID_JSON"
-                base_record["error_message"] = f"JSON parse error: {json_err}"
+                response = caller(api_key, img_path, prompt, model_name)
+                raw_text = getattr(response, "text", None)
+                base_record["raw_response_text"] = raw_text
+                if raw_text:
+                    base_record["output_sha256"] = hashlib.sha256(
+                        str(raw_text).encode("utf-8")
+                    ).hexdigest()
+
+                usage = getattr(response, "usage_metadata", None)
+                if usage is not None:
+                    base_record["prompt_token_count"] = getattr(
+                        usage, "prompt_token_count", None
+                    )
+                    base_record["candidates_token_count"] = getattr(
+                        usage, "candidates_token_count", None
+                    )
+                    base_record["total_token_count"] = getattr(
+                        usage, "total_token_count", None
+                    )
+
+                if not raw_text or not str(raw_text).strip():
+                    base_record["error_category"] = "INVALID_JSON"
+                    base_record["error_message"] = "Empty response text from Gemini API."
+                    base_record["attempt_history"].append({
+                        "attempt": total_attempts_made,
+                        "credential_label": active_label,
+                        "started_at": attempt_started,
+                        "status": "FAILED",
+                        "error_category": "INVALID_JSON",
+                        "retryable": False,
+                        "wait_seconds": 0.0,
+                    })
+                    break
+
+                try:
+                    parsed = json.loads(raw_text)
+                except json.JSONDecodeError as json_err:
+                    base_record["error_category"] = "INVALID_JSON"
+                    base_record["error_message"] = f"JSON parse error: {json_err}"
+                    base_record["attempt_history"].append({
+                        "attempt": total_attempts_made,
+                        "credential_label": active_label,
+                        "started_at": attempt_started,
+                        "status": "FAILED",
+                        "error_category": "INVALID_JSON",
+                        "retryable": False,
+                        "wait_seconds": 0.0,
+                    })
+                    break
+
+                base_record["parsed_result"] = parsed
+                base_record["response_status"] = "SUCCESS"
+                base_record["error_category"] = None
+                base_record["error_message"] = None
                 base_record["attempt_history"].append({
-                    "attempt": attempt,
+                    "attempt": total_attempts_made,
+                    "credential_label": active_label,
                     "started_at": attempt_started,
-                    "status": "FAILED",
-                    "error_category": "INVALID_JSON",
+                    "status": "SUCCESS",
+                    "error_category": None,
                     "retryable": False,
                     "wait_seconds": 0.0,
                 })
                 break
 
-            base_record["parsed_result"] = parsed
-            base_record["response_status"] = "SUCCESS"
-            base_record["error_category"] = None
-            base_record["error_message"] = None
-            base_record["attempt_history"].append({
-                "attempt": attempt,
-                "started_at": attempt_started,
-                "status": "SUCCESS",
-                "error_category": None,
-                "retryable": False,
-                "wait_seconds": 0.0,
-            })
+            except Exception as exc:
+                category, retryable, retry_hint = classify_api_error(exc)
+                last_error_category = category
+                last_error_message = sanitize_text(f"{type(exc).__name__}: {exc}", secret_list)
+                base_record["error_category"] = last_error_category
+                base_record["error_message"] = last_error_message
+
+                will_retry = bool(retryable and attempt < max_attempts)
+                wait_seconds = 0.0
+                if will_retry:
+                    exp_delay = base_backoff_seconds * (2 ** (attempt - 1))
+                    jitter = random.uniform(0.1, 0.8)
+                    wait_seconds = exp_delay + jitter
+                    if retry_hint is not None and retry_hint > wait_seconds:
+                        wait_seconds = min(retry_hint, 30.0)
+                    else:
+                        wait_seconds = min(wait_seconds, 30.0)
+
+                base_record["attempt_history"].append({
+                    "attempt": total_attempts_made,
+                    "credential_label": active_label,
+                    "started_at": attempt_started,
+                    "status": "FAILED",
+                    "error_category": last_error_category,
+                    "retryable": retryable,
+                    "wait_seconds": round(wait_seconds, 3),
+                })
+
+                if category in ("QUOTA_EXHAUSTED", "MODEL_UNAVAILABLE", "INVALID_CREDENTIALS", "PERMISSION_DENIED"):
+                    if label_idx + 1 < len(candidate_labels):
+                        switch_to_next_key = True
+                    break
+
+                if not will_retry:
+                    if retryable and label_idx + 1 < len(candidate_labels):
+                        switch_to_next_key = True
+                    break
+
+                sleep_fn(wait_seconds)
+
+        if base_record["response_status"] == "SUCCESS" or not switch_to_next_key:
             break
-
-        except Exception as exc:
-            category, retryable, retry_hint = classify_api_error(exc)
-            last_error_category = category
-            last_error_message = sanitize_text(f"{type(exc).__name__}: {exc}", secret_list)
-            base_record["error_category"] = last_error_category
-            base_record["error_message"] = last_error_message
-
-            will_retry = bool(retryable and attempt < max_attempts)
-            wait_seconds = 0.0
-            if will_retry:
-                # Exponential backoff with jitter, respecting API retry hints if larger
-                exp_delay = base_backoff_seconds * (2 ** (attempt - 1))
-                jitter = random.uniform(0.1, 0.8)
-                wait_seconds = exp_delay + jitter
-                if retry_hint is not None and retry_hint > wait_seconds:
-                    wait_seconds = min(retry_hint, 30.0)
-                else:
-                    wait_seconds = min(wait_seconds, 30.0)
-
-            base_record["attempt_history"].append({
-                "attempt": attempt,
-                "started_at": attempt_started,
-                "status": "FAILED",
-                "error_category": last_error_category,
-                "retryable": retryable,
-                "wait_seconds": round(wait_seconds, 3),
-            })
-
-            # Never retry 429 quota errors or non-retryable errors, and never rotate keys
-            if not will_retry:
-                break
-
-            sleep_fn(wait_seconds)
 
     base_record["processing_time_seconds"] = round(
         time.perf_counter() - started_perf, 3

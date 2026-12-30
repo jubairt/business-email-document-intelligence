@@ -116,6 +116,8 @@ DANGEROUS_ATTACHMENT_EXTENSIONS = {
 }
 
 DEFAULT_MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024  # 50 MB per attachment
+MAX_OOXML_UNCOMPRESSED_BYTES = 200 * 1024 * 1024  # 200 MB max expanded OOXML size
+MAX_OOXML_COMPRESSION_RATIO = 100  # Block suspected ZIP bombs (>100x expansion)
 
 OUTCOME_COMPLETE_SUCCESS = "COMPLETE_SUCCESS"
 OUTCOME_PARTIAL_SUCCESS = "PARTIAL_SUCCESS"
@@ -245,7 +247,22 @@ def _validate_attachment_signature(file_format, payload, filename_label):
         if zipfile.is_zipfile(io.BytesIO(payload)):
             try:
                 with zipfile.ZipFile(io.BytesIO(payload)) as zf:
-                    names = set(zf.namelist())
+                    infos = zf.infolist()
+                    total_uncompressed = sum(max(0, int(zi.file_size)) for zi in infos)
+                    total_compressed = sum(max(0, int(zi.compress_size)) for zi in infos)
+                    if total_uncompressed > MAX_OOXML_UNCOMPRESSED_BYTES:
+                        return (
+                            False,
+                            f"Attachment '{filename_label}' expanded size ({total_uncompressed} bytes) exceeds safety limit ({MAX_OOXML_UNCOMPRESSED_BYTES} bytes).",
+                            notes,
+                        )
+                    if total_compressed > 0 and (total_uncompressed / total_compressed) > MAX_OOXML_COMPRESSION_RATIO:
+                        return (
+                            False,
+                            f"Attachment '{filename_label}' has suspicious compression ratio ({total_uncompressed / total_compressed:.1f}x) and was blocked as a potential ZIP bomb.",
+                            notes,
+                        )
+                    names = {zi.filename for zi in infos}
                     lower_names = {n.lower() for n in names}
                     if any(n.endswith("vbaproject.bin") for n in lower_names):
                         return (

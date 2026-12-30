@@ -402,32 +402,21 @@ def _format_table_chunk_text(
     context_note=None,
     continuation_note=None,
 ):
-    """Format a structured header-aware table chunk preserving column-to-value bindings."""
-    lines = []
-    if sheet_name:
-        lines.append(f"Worksheet: {sheet_name}")
-    if title:
-        lines.append(f"Table Title: {title}")
-    if context_note:
-        lines.append(f"Context: {context_note}")
-    if continuation_note:
-        lines.append(f"Cross-Page Continuation: {continuation_note}")
-    if total_parts > 1:
-        lines.append(f"Row Group: {part_idx} of {total_parts}")
-    if units:
-        lines.append(f"Units: {units}")
-    if headers:
-        lines.append("Columns: " + " | ".join(str(h) for h in headers))
-    lines.append("Rows:")
-    for r_i, row in enumerate(rows, 1):
-        pairs = []
-        for c_i, val in enumerate(row):
-            col_name = headers[c_i] if c_i < len(headers) else f"Col_{c_i+1}"
-            pairs.append(f"{col_name}: {val}")
-        lines.append(f"  {r_i}. " + " ; ".join(pairs))
-    if footnotes:
-        lines.append("Footnotes: " + " | ".join(footnotes))
-    return "\n".join(lines)
+    """Delegate to the single canonical structured table formatter."""
+    import structured_formatter
+
+    return structured_formatter.format_table_text(
+        title=title,
+        headers=headers,
+        rows=rows,
+        units=units,
+        footnotes=footnotes,
+        part_idx=part_idx,
+        total_parts=total_parts,
+        sheet_name=sheet_name,
+        context_note=context_note,
+        continuation_note=continuation_note,
+    )
 
 
 def _extract_table_context_paragraph(page_record, table_index):
@@ -779,122 +768,22 @@ def _format_visual_group_text(
     page_refs=None,
     timeline_structure=None,
 ):
-    """Render structured visual elements, sections, connectors, tables, axes, and relationships into a coherent chunk body."""
-    lines = []
-    if vis_title:
-        lines.append(f"Visual Title: {vis_title}")
-    if layout_kind:
-        lines.append(f"Visual Type: {layout_kind}")
-    if isinstance(page_refs, dict) and page_refs.get("pdf_page_position") is not None:
-        pdf_p = page_refs["pdf_page_position"]
-        prt_p = page_refs.get("printed_page_number")
-        if prt_p is not None and str(prt_p) != str(pdf_p):
-            lines.append(f"Page References: PDF page position {pdf_p}, Printed page number {prt_p}")
-        elif prt_p is not None:
-            lines.append(f"Page References: PDF page position {pdf_p}, Printed page number {prt_p}")
+    """Delegate to the single canonical structured visual/timeline/diagram formatter."""
+    import structured_formatter
 
-    if axes_obj:
-        if axes_obj.get("units"):
-            lines.append(f"Units: {axes_obj['units']}")
-        if axes_obj.get("legend_items"):
-            lines.append("Legend: " + ", ".join(str(x) for x in axes_obj["legend_items"]))
-        if axes_obj.get("y_axis_tick_labels_top_to_bottom"):
-            lines.append("Y-Axis Ticks: " + ", ".join(str(x) for x in axes_obj["y_axis_tick_labels_top_to_bottom"]))
-        if axes_obj.get("x_axis_tick_labels_left_to_right"):
-            lines.append("X-Axis Labels: " + ", ".join(str(x) for x in axes_obj["x_axis_tick_labels_left_to_right"]))
-
-    for tbl in (tables or []):
-        t_txt = _format_table_chunk_text(
-            tbl.get("title") or vis_title,
-            tbl.get("headers") or [],
-            tbl.get("rows") or [],
-            tbl.get("units"),
-            tbl.get("footnotes") or [],
-            1,
-            1,
-        )
-        lines.append(t_txt)
-
-    if sections:
-        lines.append("Sections:")
-        for sec in sections:
-            stitle = sec.get("section_title") or sec.get("container_id") or sec.get("section_id")
-            cids = sec.get("contained_element_ids") or []
-            lines.append(f"  - [{sec.get('section_id')}] {stitle} | container={sec.get('container_id')} | elements={cids}")
-
-    if isinstance(timeline_structure, dict) and timeline_structure.get("timeline"):
-        lines.append("Timeline Hierarchy:")
-        doc_lvl = timeline_structure.get("document_level") or {}
-        if doc_lvl.get("reporting_period"):
-            lines.append(f"  Reporting Period: {doc_lvl['reporting_period']}")
-        for grp in timeline_structure["timeline"]:
-            lines.append(f"  Month/Period: {grp.get('period')} (order={grp.get('period_order')})")
-            for ev in grp.get("events") or []:
-                ic_desc = ", ".join(
-                    (ic.get("description") or ic.get("color_family") or "icon")
-                    for ic in (ev.get("icons") or [])
-                )
-                ic_part = f" | icons=[{ic_desc}]" if ic_desc else " | icons=[]"
-                conf_part = f" | uncertainty={ev['uncertainty']}" if ev.get("uncertainty") else ""
-                lines.append(
-                    f"    - [{ev.get('event_id')}] pos={ev.get('position')} ord={ev.get('vertical_order')} "
-                    f"conn={bool((ev.get('connector') or {}).get('connected_to_timeline'))}{ic_part}{conf_part}: "
-                    f"{ev.get('text')}"
-                )
-
-    if elements:
-        lines.append("Visual Elements:")
-        for el in elements:
-            etype = el.get("element_type")
-            etxt = el.get("exact_text")
-            val = el.get("numerical_value")
-            unit = el.get("unit_or_currency")
-            desc = el.get("description_or_label")
-            period = el.get("period_or_context")
-            spat = el.get("spatial_relationship")
-            cid = el.get("container_id")
-            parts = [f"[{el.get('element_id')}:{etype}]"]
-            if etxt:
-                parts.append(str(etxt).replace("\n", " "))
-            if val is not None:
-                parts.append(f"(value={val}{(' ' + str(unit)) if unit else ''})")
-            if desc and (not etxt or str(desc).lower() not in str(etxt).lower()):
-                parts.append(f"| desc={desc}")
-            if period:
-                parts.append(f"| period={period}")
-            if cid:
-                parts.append(f"| container={cid}")
-            if spat:
-                parts.append(f"| pos={spat}")
-            if el.get("uncertainty"):
-                parts.append(f"| uncertain={el['uncertainty']}")
-            lines.append("  - " + " ".join(parts))
-
-    if connectors:
-        lines.append("Connectors:")
-        for c in connectors:
-            unres = c.get("unresolved_endpoints") or []
-            unres_note = f" | unresolved={unres}" if unres else ""
-            lines.append(
-                f"  - [{c.get('connector_id')}:{c.get('connector_type')}] "
-                f"{c.get('source_element_id')} -> {c.get('target_element_id')} "
-                f"(dir={c.get('direction')}{unres_note})"
-            )
-
-    if relationships:
-        lines.append("Relationships:")
-        el_map = {e.get("element_id"): (e.get("exact_text") or e.get("description_or_label") or e.get("element_id")) for e in elements}
-        for r in relationships:
-            sid = r.get("source_id")
-            tid = r.get("target_id")
-            src_lbl = f"[{sid}] {str(el_map.get(sid, sid)).replace(chr(10), ' ')[:55]}" if sid else "None"
-            tgt_lbl = f"[{tid}] {str(el_map.get(tid, tid)).replace(chr(10), ' ')[:55]}" if tid else "None"
-            lines.append(f"  - {src_lbl} --[{r.get('relationship_type')}]--> {tgt_lbl}")
-
-    if uncertain_items:
-        lines.append("Recorded Uncertainty: " + "; ".join(str(u) for u in uncertain_items))
-
-    return "\n".join(lines)
+    return structured_formatter.format_visual_group_text(
+        vis_title=vis_title,
+        layout_kind=layout_kind,
+        axes_obj=axes_obj,
+        elements=elements,
+        tables=tables,
+        relationships=relationships,
+        uncertain_items=uncertain_items,
+        sections=sections,
+        connectors=connectors,
+        page_refs=page_refs,
+        timeline_structure=timeline_structure,
+    )
 
 
 def _classify_visual_chunk_type(kind):

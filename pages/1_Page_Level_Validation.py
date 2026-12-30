@@ -417,13 +417,35 @@ with col_ext:
     if canon is None and docl is None and not sidecars:
         st.info("No on-disk extractor JSON found for this page.")
     else:
-        # 1. Extracted Text (primary, expanded by default)
-        if md_text.strip():
-            st.text_area("Extracted Text / Markdown", md_text, height=280, key=f"ext_md_{doc_id}_{cur_page}", disabled=True)
-        elif native_text.strip():
-            st.text_area("Native PDF Text", native_text, height=280, key=f"ext_nat_{doc_id}_{cur_page}", disabled=True)
+        import structured_formatter
+
+        canonical_structured_text = structured_formatter.format_canonical_page_text(
+            canon_page=canon,
+            docl_page=docl,
+            vis_recons=vis_recons,
+            recon_timeline=recon_timeline,
+            tables=tables,
+        )
+        # 1. Human-readable canonical structured extraction (primary, expanded by default)
+        if canonical_structured_text.strip():
+            st.text_area(
+                "Structured Extraction (Canonical — same formatter used by chunker)",
+                canonical_structured_text,
+                height=340,
+                key=f"ext_canon_struct_{doc_id}_{cur_page}",
+                disabled=True,
+            )
         else:
-            st.caption("No extracted text recorded for this page.")
+            st.caption("No structured extracted content recorded for this page.")
+
+        # 1b. Raw OCR / Markdown output (collapsed by default for side-by-side provenance inspection)
+        with st.expander("Raw OCR / Markdown Output", expanded=False):
+            if md_text.strip():
+                st.text_area("Extracted Text / Markdown", md_text, height=240, key=f"ext_md_{doc_id}_{cur_page}", disabled=True)
+            elif native_text.strip():
+                st.text_area("Native PDF Text", native_text, height=240, key=f"ext_nat_{doc_id}_{cur_page}", disabled=True)
+            else:
+                st.caption("No raw OCR/markdown text recorded for this page.")
 
         # 2. Extracted Tables (collapsed by default)
         with st.expander(f"Extracted Tables ({len(tables)})", expanded=False):

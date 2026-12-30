@@ -7,12 +7,15 @@ from datetime import datetime, timezone
 import hashlib
 from importlib import metadata as importlib_metadata
 import json
+import logging
 import os
 from pathlib import Path
 import re
 import time
 
 import pymupdf
+
+logger = logging.getLogger(__name__)
 
 
 def calculate_sha256(file_path):
@@ -215,8 +218,8 @@ def get_peak_memory_mb():
             handle, ctypes.byref(counters), counters.cb
         ):
             return round(counters.PeakWorkingSetSize / (1024 * 1024), 2)
-    except Exception:
-        pass
+    except (AttributeError, OSError, ValueError) as exc:
+        logger.debug("Process peak memory lookup unavailable: %s", exc)
     return None
 
 
@@ -831,8 +834,8 @@ def extract_visual_diagram_metadata(image_path, visual_rec):
                     meta["diagram_type"] == "chart_or_bubble_diagram" and "%" not in full_text
                 ):
                     meta["diagram_type"] = "flowchart_or_diagram"
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Diagram geometry enrichment skipped due to error: %s", exc)
 
     return meta
 
@@ -1577,7 +1580,27 @@ def _parse_financial_number(raw_text):
     # Flag parenthesized/short malformed tokens like (OL), (LL), (906'0L), or CJK dash
     if is_negative and inner:
         return None, True
-    if any(ch.isdigit() for ch in s) or s == "一":
+    if s == "一":
+        return None, True
+    if any(ch.isdigit() for ch in s):
+        # Avoid flagging multi-word descriptive prose cells (e.g., statute titles or dates)
+        # that contain plain integers/years, while still flagging garbled numeric OCR tokens,
+        # currency/comma/decimal multi-value merges, and mixed alphanumeric tokens.
+        tokens = s.split()
+        if len(tokens) >= 3:
+            alpha_words = [t for t in tokens if re.fullmatch(r"[A-Za-z][A-Za-z'\-().,;:]*", t) and len(re.sub(r"[^A-Za-z]", "", t)) >= 3]
+            digit_tokens = [t for t in tokens if any(ch.isdigit() for ch in t)]
+            has_mixed_alnum = any(re.search(r"[A-Za-z]", t) and re.search(r"\d", t) for t in digit_tokens)
+            has_fin_punctuation = any(ch in s for ch in ("£", "$", "€", "¥", "%", "'")) or bool(re.search(r"\d[.,]\d", s))
+            has_multiple_bare_nums = sum(1 for t in digit_tokens if re.fullmatch(r"\(?\-?\d{1,3}(?:,\d{3})*(?:\.\d+)?\)?", t)) >= 2 and not all(re.fullmatch(r"(19|20)\d{2}", re.sub(r"[^\d]", "", t)) for t in digit_tokens)
+            if (
+                len(alpha_words) >= 2
+                and len(digit_tokens) < len(alpha_words)
+                and not has_mixed_alnum
+                and not has_fin_punctuation
+                and not has_multiple_bare_nums
+            ):
+                return None, False
         return None, True
 
     return None, False
@@ -4175,8 +4198,8 @@ def extract_xlsx_document(
             if wb is not None:
                 try:
                     wb.close()
-                except Exception:
-                    pass
+                except (OSError, ValueError, RuntimeError) as close_exc:
+                    logger.debug("Workbook close failed during error cleanup: %s", close_exc)
         msg = str(exc)
         err_type = "password_protected" if "encrypt" in msg.lower() or "password" in msg.lower() else "corrupted"
         return _failure_extraction_result(
@@ -4236,8 +4259,8 @@ def extract_xlsx_document(
             if wb is not None:
                 try:
                     wb.close()
-                except Exception:
-                    pass
+                except (OSError, ValueError, RuntimeError) as close_exc:
+                    logger.debug("Workbook close failed during error cleanup: %s", close_exc)
 
     if not sheet_payloads:
         return _failure_extraction_result(
@@ -4675,49 +4698,15 @@ if __name__ == "__main__":
     parser.add_argument("--test-safety", action="store_true", help="Run Stage 6 safety & provenance tests")
     parser.add_argument("--test-visual-recon", action="store_true", help="Run Stage 8A visual reconstruction tests")
     parser.add_argument("--consolidate", action="store_true", help="Run Stage 9 canonical dataset consolidation & validation")
+    parser.add_argument("--consolidation-config", default=None, help="Path to JSON file defining stage_overrides and vision_sources for --consolidate")
     args = parser.parse_args()
 
     if args.consolidate:
-        s9_overrides = [
-            {
-                "stage_name": "stage8a18",
-                "extracted_dir": "data/visual_reconstructions/stage8a18_orientation_integration/extracted_pages",
-                "pages": [98, 99, 100, 101, 102, 223, 233, 237],
-            },
-            {
-                "stage_name": "stage8a20",
-                "extracted_dir": "data/visual_reconstructions/stage8a20_remaining_rotated_pages/extracted_pages",
-                "pages": [109, 111, 112, 113, 169, 174, 183, 235],
-            },
-            {
-                "stage_name": "stage8a21",
-                "extracted_dir": "data/visual_reconstructions/stage8a21_page110_orientation_fix/extracted_pages",
-                "pages": [110],
-            },
-        ]
-        s9_vision = [
-            {
-                "stage_name": "stage8b_batch1",
-                "directory": "data/visual_reconstructions/stage8b_batch1",
-                "glob_pattern": "page_*_gemini.json",
-            },
-            {
-                "stage_name": "stage8b_batch2",
-                "directory": "data/visual_reconstructions/stage8b_batch2",
-                "glob_pattern": "page_*_gemini.json",
-                "superseded_files": ["page_098_gemini.json"],
-            },
-            {
-                "stage_name": "stage8e1",
-                "directory": "data/visual_reconstructions/stage8e1_targeted_recovery",
-                "glob_pattern": "p*_gemini.json",
-            },
-            {
-                "stage_name": "stage8e2",
-                "directory": "data/visual_reconstructions/stage8e2_priority2_recovery",
-                "glob_pattern": "p*_gemini.json",
-            },
-        ]
+        if not args.consolidation_config:
+            raise SystemExit("Error: --consolidate requires --consolidation-config <path.json> with 'stage_overrides' and 'vision_sources'.")
+        cfg_data = json.loads(Path(args.consolidation_config).read_text(encoding="utf-8"))
+        s9_overrides = cfg_data.get("stage_overrides") or []
+        s9_vision = cfg_data.get("vision_sources") or []
         idx = consolidate_canonical_dataset(stage_overrides=s9_overrides, vision_sources=s9_vision)
         val = validate_canonical_dataset(
             expected_total_pages=idx["total_expected_pages"],

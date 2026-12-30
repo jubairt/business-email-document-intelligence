@@ -111,7 +111,7 @@ def _is_chart_or_axis_token(text):
         return True
     if re.match(r"^\d{4}-\d{2}$", t):
         return True
-    if re.match(r"^(Assets|Liabilities|Net balance|003-|200.*)$", t, re.I):
+    if re.match(r"^(Assets|Liabilities|Net\s+balance|Total|Revenue|Expenses|Profit|Loss)\b", t, re.I):
         return True
     return False
 
@@ -800,7 +800,17 @@ def assess_region(region, page_data):
         text_q = "UNCERTAIN"
 
     if rtype in ("chart", "bubble_diagram", "flowchart"):
-        garbled = [it.get("text") for it in items_for_region if (it.get("text") or "").strip() in ("003-", "200", "2010- Liabilities")]
+        garbled = [
+            it.get("text")
+            for it in items_for_region
+            if (
+                re.fullmatch(r"\d{2,4}-", (it.get("text") or "").strip())
+                or (
+                    (it.get("score") is None or float(it.get("score")) < 0.70)
+                    and re.fullmatch(r"\d{4}-\s+[A-Za-z]{4,}", (it.get("text") or "").strip())
+                )
+            )
+        ]
         if garbled:
             text_comp = "INCOMPLETE_OR_GARBLED"
             defects.append(f"Garbled/truncated rotated axis tokens observed: {garbled}.")

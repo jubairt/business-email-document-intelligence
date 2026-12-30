@@ -1,12 +1,40 @@
 # Environment & secrets
 .env
+.env.*
+!.env.example
 
-# Python cache & virtualenvs
+# Python cache, bytecode & virtualenvs
 __pycache__/
 *.py[cod]
+*$py.class
 .venv/
 venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 
-# Local runtime data, artifacts & logs
+# IDE & editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Local runtime data, uploads, quarantine, indexes, dumps & backups
 data/
+uploads/
+quarantine/
+backups/
+reference_docs/
 *.log
+*.faiss
+*.sql
+*.dump
+*.bak
+*.tmp
+*.eml
+*.pdf
+*.docx
+*.xlsx
